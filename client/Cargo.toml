@@ -1,0 +1,10 @@
+[package]
+name = "client"
+version = "0.1.0"
+edition = "2024"
+default-run = "client"
+
+[dependencies]
+ratatui = "0.30.2"
+rpassword = "7.5.5"
+serde_json = "1.0.157"

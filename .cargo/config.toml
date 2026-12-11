@@ -1,0 +1,5 @@
+[alias]
+# cargo run_server -> async server on port 3490
+run_server = "run -p async_server -- 3490"
+# cargo chat juniper localhost 3490 -> tui client
+chat = "run -p client --bin tui --"
