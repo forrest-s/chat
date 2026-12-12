@@ -1,8 +1,8 @@
-use client::{encode_packet, format_message, get_next_packet};
-use serde_json::{json, Value};
+use client::{Incoming, connect};
+use serde_json::json;
 use std::env;
 use std::io::{self, BufRead, Write};
-use std::net::TcpStream;
+use std::sync::mpsc::Receiver;
 use std::thread;
 
 fn main() {
@@ -17,20 +17,29 @@ fn main() {
     let port: u16 = args[3].parse().expect("port must be a number");
 
     // ask for the password without showing it on screen
-    let password = rpassword::prompt_password("password: ").expect("could not read password");
+    let password = rpassword::prompt_password("password (enter for none): ")
+        .expect("could not read password");
 
-    // connect and say hello with the password
-    let mut stream = TcpStream::connect((host.as_str(), port)).expect("connect failed");
-    send_packet(
-        &mut stream,
-        &json!({"type": "hello", "nick": nick, "password": password}),
-    );
+    // connect and say hello, tls is used when a ca.pem is found
+    let connection = match connect(host, port, &nick, &password) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("could not connect: {}", e);
+            std::process::exit(1);
+        }
+    };
+    if connection.encrypted {
+        println!("*** encrypted connection");
+    } else {
+        println!("*** not encrypted, no ca.pem found");
+    }
 
-    // receiver thread gets its own handle to the socket
-    let reader = stream.try_clone().expect("clone failed");
+    // receiver thread prints whatever the network side passes along
     let prompt = format!("{}> ", nick);
     let receiver_prompt = prompt.clone();
-    thread::spawn(move || receiver(reader, receiver_prompt));
+    let sender = connection.sender;
+    let incoming = connection.incoming;
+    thread::spawn(move || receiver(incoming, receiver_prompt));
 
     // main thread reads input and sends chat messages
     print_prompt(&prompt);
@@ -47,8 +56,10 @@ fn main() {
                 break;
             }
             // other / commands are skipped like in the python client
-        } else if !line.is_empty() {
-            send_packet(&mut stream, &json!({"type": "chat", "message": line}));
+        } else if !line.is_empty()
+            && !sender.send(json!({"type": "chat", "message": line}))
+        {
+            println!("*** message too long, not sent");
         }
         print_prompt(&prompt);
     }
@@ -56,33 +67,17 @@ fn main() {
     // returning from main ends the program, receiver thread included
 }
 
-// print every packet from the server until it hangs up
-fn receiver(mut stream: TcpStream, prompt: String) {
-    let mut buffer: Vec<u8> = Vec::new();
-    loop {
-        let message = match get_next_packet(&mut stream, &mut buffer) {
-            Some(m) => m,
-            None => {
+// print every line from the server until it hangs up
+fn receiver(incoming: Receiver<Incoming>, prompt: String) {
+    while let Ok(item) = incoming.recv() {
+        match item {
+            Incoming::Message(line) => print_message(&line, &prompt),
+            Incoming::Disconnected => {
                 print_message("*** server disconnected", &prompt);
                 return;
             }
-        };
-        if let Some(line) = format_message(&message) {
-            print_message(&line, &prompt);
         }
     }
-}
-
-// 2 byte big endian length followed by utf-8 json, too big messages are dropped
-fn send_packet(stream: &mut TcpStream, payload: &Value) {
-    let packet = match encode_packet(payload) {
-        Some(p) => p,
-        None => {
-            println!("*** message too long, not sent");
-            return;
-        }
-    };
-    let _ = stream.write_all(&packet);
 }
 
 // print a message on its own line, then put the prompt back

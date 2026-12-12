@@ -1,25 +1,89 @@
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::OwnedReadHalf;
-use tokio::net::{TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::broadcast::{self, Sender, error::RecvError};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
-// how long a new connection gets to send a hello
+// how long a new connection gets to finish tls and send a hello
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
+// how long a write to one client can take before that client gets dropped
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 // how many packets a client can fall behind before it gets dropped
 const CHANNEL_SIZE: usize = 100;
+
+// connection limits, for the whole server and for one ip address
+const MAX_CONNECTIONS: usize = 100;
+const MAX_PER_IP: usize = 5;
+
+// wrong passwords allowed from one ip before it's locked out
+const MAX_FAILURES: u32 = 5;
+const LOCKOUT: Duration = Duration::from_secs(10 * 60);
+
+// a client can send a burst of this many messages, then one per second
+const BURST: f64 = 5.0;
+const REFILL_PER_SEC: f64 = 1.0;
+
+// longest chat message and nick, in characters
+const MAX_MESSAGE_CHARS: usize = 1000;
+const MAX_NICK_CHARS: usize = 32;
 
 // every encoded packet goes out to all joined clients through this channel
 type Packet = Arc<Vec<u8>>;
 
 // nicks currently in the chat, so two clients can't share one
 type Nicks = Arc<Mutex<HashSet<String>>>;
+
+// what the server remembers about each ip address
+#[derive(Default)]
+struct IpState {
+    connections: usize,
+    failures: u32,
+    blocked_until: Option<Instant>,
+}
+
+type IpTable = Arc<Mutex<HashMap<IpAddr, IpState>>>;
+
+// everything the client tasks share
+#[derive(Clone)]
+struct Shared {
+    sender: Sender<Packet>,
+    password: Arc<Option<String>>,
+    nicks: Nicks,
+    ips: IpTable,
+}
+
+// counts one connection for an ip, and gives the slot back automatically when dropped
+struct IpSlot {
+    ip: IpAddr,
+    ips: IpTable,
+    // holding the permit keeps one of the MAX_CONNECTIONS spots taken
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for IpSlot {
+    fn drop(&mut self) {
+        let mut ips = self.ips.lock().unwrap();
+        if let Some(state) = ips.get_mut(&self.ip) {
+            state.connections -= 1;
+            // forget ips with nothing left to remember
+            if state.connections == 0 && state.failures == 0 {
+                ips.remove(&self.ip);
+            }
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -33,10 +97,21 @@ async fn main() {
 
     // password is optional, without it any client can join like the class spec
     let password = env::var("CHAT_PASSWORD").ok().filter(|p| !p.is_empty());
-    let password = Arc::new(password);
     if password.is_some() {
         println!("password required");
     }
+
+    // tls is on when both certificate files are given
+    let acceptor = match (env::var("CHAT_CERT"), env::var("CHAT_KEY")) {
+        (Ok(cert), Ok(key)) => {
+            println!("tls on");
+            Some(load_tls(&cert, &key))
+        }
+        _ => {
+            println!("tls off, traffic is not encrypted");
+            None
+        }
+    };
 
     // make listener socket, bind to port and start listening
     let listener = TcpListener::bind(("0.0.0.0", port))
@@ -44,9 +119,14 @@ async fn main() {
         .expect("bind failed");
     println!("waiting for connection");
 
-    // one channel for the whole server, each joined client subscribes to it
     let (sender, _) = broadcast::channel::<Packet>(CHANNEL_SIZE);
-    let nicks: Nicks = Arc::new(Mutex::new(HashSet::new()));
+    let shared = Shared {
+        sender,
+        password: Arc::new(password),
+        nicks: Arc::new(Mutex::new(HashSet::new())),
+        ips: Arc::new(Mutex::new(HashMap::new())),
+    };
+    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut next_id: u64 = 0;
 
     loop {
@@ -56,25 +136,88 @@ async fn main() {
         };
         let id = next_id;
         next_id += 1;
+
+        // turn away connections over the limits before spending anything on them
+        let slot = match take_slot(&connections, &shared.ips, addr) {
+            Ok(slot) => slot,
+            Err(reason) => {
+                println!("{}: refused, {}", addr, reason);
+                continue;
+            }
+        };
         println!("{}: connected", addr);
 
-        // a task is like a thread but cheap, thousands of idle clients cost very little
-        let sender = sender.clone();
-        let password = Arc::clone(&password);
-        let nicks = Arc::clone(&nicks);
-        tokio::spawn(handle_client(id, stream, sender, password, nicks));
+        let shared = shared.clone();
+        let acceptor = acceptor.clone();
+        tokio::spawn(async move {
+            match acceptor {
+                // the tls handshake has to finish within the hello time limit too
+                Some(acceptor) => match timeout(HELLO_TIMEOUT, acceptor.accept(stream)).await {
+                    Ok(Ok(tls)) => handle_client(id, addr.ip(), tls, shared).await,
+                    _ => println!("client {}: tls handshake failed", id),
+                },
+                None => handle_client(id, addr.ip(), stream, shared).await,
+            }
+            // the slot drops here, giving the connection back
+            drop(slot);
+        });
     }
 }
 
-async fn handle_client(
-    id: u64,
-    stream: TcpStream,
-    sender: Sender<Packet>,
-    password: Arc<Option<String>>,
-    nicks: Nicks,
-) {
+// check the server and per ip limits, and lockouts from wrong passwords
+fn take_slot(
+    connections: &Arc<Semaphore>,
+    ips: &IpTable,
+    addr: SocketAddr,
+) -> Result<IpSlot, &'static str> {
+    let ip = addr.ip();
+    let mut table = ips.lock().unwrap();
+    let state = table.entry(ip).or_default();
+
+    if let Some(until) = state.blocked_until {
+        if Instant::now() < until {
+            return Err("locked out for wrong passwords");
+        }
+        // lockout is over, start fresh
+        state.blocked_until = None;
+        state.failures = 0;
+    }
+    if state.connections >= MAX_PER_IP {
+        return Err("too many connections from this ip");
+    }
+    let permit = Arc::clone(connections)
+        .try_acquire_owned()
+        .map_err(|_| "server is full")?;
+
+    state.connections += 1;
+    Ok(IpSlot {
+        ip,
+        ips: Arc::clone(ips),
+        _permit: permit,
+    })
+}
+
+// read the certificate and key files into a tls acceptor
+fn load_tls(cert_path: &str, key_path: &str) -> TlsAcceptor {
+    let certs: Vec<CertificateDer> = CertificateDer::pem_file_iter(cert_path)
+        .expect("could not open CHAT_CERT")
+        .collect::<Result<_, _>>()
+        .expect("CHAT_CERT is not a valid certificate");
+    let key = PrivateKeyDer::from_pem_file(key_path).expect("could not read CHAT_KEY");
+    let config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("certificate and key don't match");
+    TlsAcceptor::from(Arc::new(config))
+}
+
+// works the same over a plain tcp stream or a tls stream
+async fn handle_client<S>(id: u64, ip: IpAddr, stream: S, shared: Shared)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // separate halves so this task can read and write at the same time
-    let (mut reader, mut writer) = stream.into_split();
+    let (mut reader, mut writer) = tokio::io::split(stream);
     let mut buffer: Vec<u8> = Vec::new();
 
     // the first packet has to be a hello, and it has to show up in time
@@ -85,46 +228,65 @@ async fn handle_client(
             return;
         }
     };
-    let nick = hello["nick"].as_str().unwrap_or("").to_string();
+    let nick = hello["nick"].as_str().unwrap_or("").trim().to_string();
 
-    // wrong password: tell this client why, then hang up without a join
-    if let Some(expected) = password.as_ref()
+    // wrong password: count it against the ip, tell this client why, then hang up
+    if let Some(expected) = shared.password.as_ref()
         && hello["password"].as_str() != Some(expected.as_str())
     {
+        let locked = record_failure(&shared.ips, ip);
         println!("client {}: wrong password as {:?}", id, nick);
-        let error = json!({"type": "error", "message": "wrong password"});
-        if let Some(packet) = encode_packet(&error) {
-            let _ = writer.write_all(&packet).await;
+        let mut lines = vec!["wrong password".to_string()];
+        if locked {
+            println!("{}: locked out for {} minutes", ip, LOCKOUT.as_secs() / 60);
+            lines.push("too many wrong passwords, try again later".to_string());
         }
+        send_errors(&mut writer, &lines).await;
+        return;
+    }
+    shared.ips.lock().unwrap().entry(ip).or_default().failures = 0;
+
+    // nick has to be something, but not huge
+    let nick_chars = nick.chars().count();
+    if nick_chars == 0 || nick_chars > MAX_NICK_CHARS {
+        println!("client {}: bad nick {:?}", id, nick);
+        let line = format!("username must be 1 to {} characters", MAX_NICK_CHARS);
+        send_errors(&mut writer, &[line]).await;
         return;
     }
 
     // claim the nick, insert returns false if someone already has it
-    let taken = !nicks.lock().unwrap().insert(nick.clone());
+    let taken = !shared.nicks.lock().unwrap().insert(nick.clone());
     if taken {
         println!("client {}: nick {:?} already in use", id, nick);
         let lines = [
             format!("username {} is already in use", nick),
             "Try again with a different username.".to_string(),
         ];
-        for text in lines {
-            if let Some(packet) = encode_packet(&json!({"type": "error", "message": text})) {
-                let _ = writer.write_all(&packet).await;
-            }
-        }
+        send_errors(&mut writer, &lines).await;
         return;
     }
 
     // subscribe before the join goes out so this client sees its own join
-    let mut receiver = sender.subscribe();
+    let mut receiver = shared.sender.subscribe();
     println!("*** {} has joined the chat", nick);
-    broadcast_message(&sender, &json!({"type": "join", "nick": nick}));
+    broadcast_message(&shared.sender, &json!({"type": "join", "nick": nick}));
+
+    let mut limiter = RateLimit::new();
+    let mut chunk = [0u8; 4096];
 
     // chat packets that arrived in the same read as the hello
-    handle_packets(&mut buffer, &nick, &sender);
+    let mut notices = handle_packets(&mut buffer, &nick, &shared.sender, &mut limiter);
 
-    let mut chunk = [0u8; 4096];
     loop {
+        // tell only this client about anything it did wrong
+        if !notices.is_empty() {
+            let lines = std::mem::take(&mut notices);
+            if !send_errors(&mut writer, &lines).await {
+                break;
+            }
+        }
+
         // wait for whichever happens first: data from this client or a packet for everyone
         tokio::select! {
             result = reader.read(&mut chunk) => {
@@ -134,12 +296,19 @@ async fn handle_client(
                     Ok(n) => n,
                 };
                 buffer.extend_from_slice(&chunk[..n]);
-                handle_packets(&mut buffer, &nick, &sender);
+                notices = handle_packets(&mut buffer, &nick, &shared.sender, &mut limiter);
             }
             result = receiver.recv() => match result {
                 Ok(packet) => {
-                    if writer.write_all(&packet).await.is_err() {
-                        break;
+                    // a client that won't take data gets dropped instead of hanging here
+                    match timeout(WRITE_TIMEOUT, writer.write_all(&packet)).await {
+                        Ok(Ok(())) => {}
+                        // the write failed, the client is already gone
+                        Ok(Err(_)) => break,
+                        Err(_) => {
+                            println!("client {}: stopped reading, dropping", id);
+                            break;
+                        }
                     }
                 }
                 // this client stopped reading, drop it instead of slowing everyone down
@@ -154,13 +323,107 @@ async fn handle_client(
 
     // stop receiving before the leave goes out, then tell everyone else
     drop(receiver);
-    nicks.lock().unwrap().remove(&nick);
+    shared.nicks.lock().unwrap().remove(&nick);
     println!("*** {} has left the chat", nick);
-    broadcast_message(&sender, &json!({"type": "leave", "nick": nick}));
+    broadcast_message(&shared.sender, &json!({"type": "leave", "nick": nick}));
+}
+
+// count a wrong password, true if this one locked the ip out
+fn record_failure(ips: &IpTable, ip: IpAddr) -> bool {
+    let mut table = ips.lock().unwrap();
+    let state = table.entry(ip).or_default();
+    state.failures += 1;
+    if state.failures >= MAX_FAILURES {
+        state.blocked_until = Some(Instant::now() + LOCKOUT);
+        return true;
+    }
+    false
+}
+
+// token bucket: tokens refill over time and each message spends one
+struct RateLimit {
+    tokens: f64,
+    last: Instant,
+    // so a spammer gets told once, not once per dropped message
+    warned: bool,
+}
+
+impl RateLimit {
+    fn new() -> Self {
+        RateLimit {
+            tokens: BURST,
+            last: Instant::now(),
+            warned: false,
+        }
+    }
+
+    fn allow(&mut self) -> bool {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + elapsed * REFILL_PER_SEC).min(BURST);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            self.warned = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+// rebroadcast every complete chat packet in the buffer, returns notices for the sender
+fn handle_packets(
+    buffer: &mut Vec<u8>,
+    nick: &str,
+    sender: &Sender<Packet>,
+    limiter: &mut RateLimit,
+) -> Vec<String> {
+    let mut notices = Vec::new();
+    while let Some(message) = extract_packet(buffer) {
+        if message["type"] != "chat" {
+            continue;
+        }
+        let text = message["message"].as_str().unwrap_or("");
+        if text.chars().count() > MAX_MESSAGE_CHARS {
+            notices.push(format!(
+                "message too long, the limit is {} characters",
+                MAX_MESSAGE_CHARS
+            ));
+            continue;
+        }
+        if !limiter.allow() {
+            if !limiter.warned {
+                limiter.warned = true;
+                notices.push("slow down, messages are being dropped".to_string());
+            }
+            continue;
+        }
+        println!("{}: {}", nick, text);
+        broadcast_message(
+            sender,
+            &json!({"type": "chat", "nick": nick, "message": text}),
+        );
+    }
+    notices
+}
+
+// send error lines to one client, false if the write failed or took too long
+async fn send_errors<W: AsyncWrite + Unpin>(writer: &mut W, lines: &[String]) -> bool {
+    for text in lines {
+        if let Some(packet) = encode_packet(&json!({"type": "error", "message": text})) {
+            match timeout(WRITE_TIMEOUT, writer.write_all(&packet)).await {
+                Ok(Ok(())) => {}
+                _ => return false,
+            }
+        }
+    }
+    let _ = writer.flush().await;
+    true
 }
 
 // keep reading until one whole packet is in the buffer, None if the client hung up
-async fn read_packet(reader: &mut OwnedReadHalf, buffer: &mut Vec<u8>) -> Option<Value> {
+async fn read_packet<R: AsyncRead + Unpin>(reader: &mut R, buffer: &mut Vec<u8>) -> Option<Value> {
     let mut chunk = [0u8; 4096];
     loop {
         if let Some(message) = extract_packet(buffer) {
@@ -169,20 +432,6 @@ async fn read_packet(reader: &mut OwnedReadHalf, buffer: &mut Vec<u8>) -> Option
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => return None,
             Ok(n) => buffer.extend_from_slice(&chunk[..n]),
-        }
-    }
-}
-
-// rebroadcast every complete chat packet in the buffer
-fn handle_packets(buffer: &mut Vec<u8>, nick: &str, sender: &Sender<Packet>) {
-    while let Some(message) = extract_packet(buffer) {
-        if message["type"] == "chat" {
-            let text = message["message"].as_str().unwrap_or("");
-            println!("{}: {}", nick, text);
-            broadcast_message(
-                sender,
-                &json!({"type": "chat", "nick": nick, "message": text}),
-            );
         }
     }
 }

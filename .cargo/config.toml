@@ -3,3 +3,9 @@
 run_server = "run -p async_server -- 3490"
 # cargo chat juniper localhost 3490 -> tui client
 chat = "run -p client --bin tui --"
+
+[env]
+# certificate paths, relative to the chat folder so they work from any subfolder
+CHAT_CA = { value = "certs/ca.pem", relative = true }
+CHAT_CERT = { value = "certs/server.pem", relative = true }
+CHAT_KEY = { value = "certs/server.key", relative = true }

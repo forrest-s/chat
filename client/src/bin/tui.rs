@@ -1,4 +1,4 @@
-use client::{encode_packet, format_message, get_next_packet};
+use client::{ChatSender, Incoming, connect};
 use ratatui::{
     DefaultTerminal, Frame,
     crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
@@ -7,19 +7,10 @@ use ratatui::{
     text::Line,
     widgets::{Block, List, ListItem, Paragraph},
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use std::env;
-use std::io::Write;
-use std::net::TcpStream;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
+use std::sync::mpsc::Receiver;
 use std::time::Duration;
-
-// what the receiver thread hands to the screen
-enum Incoming {
-    Message(String),
-    Disconnected,
-}
 
 struct App {
     nick: String,
@@ -42,27 +33,30 @@ fn main() -> std::io::Result<()> {
     // ask before the tui takes over the screen, just press enter if the server has no password
     let password = rpassword::prompt_password("password (enter for none): ")?;
 
-    // connect and say hello, a server without passwords ignores the extra field
-    let mut stream = TcpStream::connect((host.as_str(), port))?;
-    send_packet(
-        &mut stream,
-        &json!({"type": "hello", "nick": nick, "password": password}),
-    );
-
-    // receiver thread passes messages to the screen through a channel
-    let (sender, incoming) = mpsc::channel();
-    let reader = stream.try_clone()?;
-    thread::spawn(move || receiver(reader, sender));
+    // connect and say hello, tls is used when a ca.pem is found
+    // a server without passwords ignores the extra field
+    let connection = match connect(host, port, &nick, &password) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("could not connect: {}", e);
+            std::process::exit(1);
+        }
+    };
+    let first_line = if connection.encrypted {
+        "*** encrypted connection"
+    } else {
+        "*** not encrypted, no ca.pem found"
+    };
 
     let app = App {
         nick,
         input: String::new(),
-        messages: Vec::new(),
+        messages: vec![first_line.to_string()],
         connected: true,
     };
 
     let terminal = ratatui::init();
-    let result = run(terminal, app, &mut stream, &incoming);
+    let result = run(terminal, app, &connection.sender, &connection.incoming);
     ratatui::restore();
     result
 }
@@ -70,7 +64,7 @@ fn main() -> std::io::Result<()> {
 fn run(
     mut terminal: DefaultTerminal,
     mut app: App,
-    stream: &mut TcpStream,
+    sender: &ChatSender,
     incoming: &Receiver<Incoming>,
 ) -> std::io::Result<()> {
     loop {
@@ -115,7 +109,7 @@ fn run(
                     // other / commands are skipped like in the python client
                 } else if !app.connected {
                     app.messages.push("*** not connected, message not sent".to_string());
-                } else if !send_packet(stream, &json!({"type": "chat", "message": line})) {
+                } else if !sender.send(json!({"type": "chat", "message": line})) {
                     app.messages.push("*** message too long, not sent".to_string());
                 }
             }
@@ -130,7 +124,7 @@ fn draw(frame: &mut Frame, app: &App) {
         Constraint::Length(3),
         Constraint::Length(1),
     ])
-    .areas(frame.area());
+        .areas(frame.area());
 
     // only the newest messages that fit inside the box
     let rows = chat_area.height.saturating_sub(2) as usize;
@@ -164,29 +158,4 @@ fn draw(frame: &mut Frame, app: &App) {
 
     let help = Line::from(" Enter: send   /q or Esc: quit").dark_gray();
     frame.render_widget(help, help_area);
-}
-
-// read packets until the server hangs up, sending each line to the screen
-fn receiver(mut stream: TcpStream, sender: Sender<Incoming>) {
-    let mut buffer: Vec<u8> = Vec::new();
-    while let Some(message) = get_next_packet(&mut stream, &mut buffer) {
-        if let Some(line) = format_message(&message) {
-            // the screen closed, nothing left to do
-            if sender.send(Incoming::Message(line)).is_err() {
-                return;
-            }
-        }
-    }
-    let _ = sender.send(Incoming::Disconnected);
-}
-
-// false if the message was too long to send
-fn send_packet(stream: &mut TcpStream, payload: &Value) -> bool {
-    match encode_packet(payload) {
-        Some(packet) => {
-            let _ = stream.write_all(&packet);
-            true
-        }
-        None => false,
-    }
 }
