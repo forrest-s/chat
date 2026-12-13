@@ -1,10 +1,12 @@
 // connection and packet code shared by the plain client and the tui client
 use serde_json::{Value, json};
+use socket2::{SockRef, TcpKeepalive};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
@@ -14,10 +16,121 @@ use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
+// where clients connect when no host or port is given
+pub const DEFAULT_HOST: &str = "chat.modestmightweb.com";
+pub const DEFAULT_PORT: u16 = 3490;
+
+// who to be and where to connect
+pub struct Args {
+    pub nick: String,
+    pub host: String,
+    pub port: u16,
+}
+
+// read [username] [host] [port], falling back to CHAT_USERNAME and the defaults above
+pub fn parse_args(program: &str) -> Args {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() > 3 || args.iter().any(|a| a == "-h" || a == "--help") {
+        usage(program);
+    }
+
+    // username from the first argument, or CHAT_USERNAME (CHAT_NICK still works too)
+    let from_env = std::env::var("CHAT_USERNAME")
+        .or_else(|_| std::env::var("CHAT_NICK"))
+        .ok()
+        .filter(|n| !n.trim().is_empty());
+    let nick = match args.first() {
+        Some(n) => n.clone(),
+        None => from_env.unwrap_or_else(|| usage(program)),
+    };
+    let host = args.get(1).cloned().unwrap_or_else(|| DEFAULT_HOST.to_string());
+    let port = match args.get(2) {
+        Some(p) => p.parse().unwrap_or_else(|_| {
+            eprintln!("port must be a number");
+            std::process::exit(1);
+        }),
+        None => DEFAULT_PORT,
+    };
+    Args { nick, host, port }
+}
+
+fn usage(program: &str) -> ! {
+    eprintln!("usage: {} [username] [host] [port]", program);
+    eprintln!("  username defaults to the CHAT_USERNAME environment variable");
+    eprintln!("  host defaults to {}, port to {}", DEFAULT_HOST, DEFAULT_PORT);
+    std::process::exit(1);
+}
+
 // what the network thread hands to the screen
 pub enum Incoming {
-    Message(String),
+    Message(Line),
     Disconnected,
+}
+
+// one line to show, and what kind it is so the tui can color it
+pub struct Line {
+    pub text: String,
+    pub kind: Kind,
+}
+
+#[derive(PartialEq)]
+pub enum Kind {
+    Chat,
+    Private,
+    Notice,
+}
+
+// what a line typed by the user means
+pub enum Input {
+    Chat(String),
+    Private { to: String, text: String },
+    Quit,
+    Usage(&'static str),
+    Ignore,
+}
+
+// turn a typed line into something to send or do
+pub fn parse_input(line: &str) -> Input {
+    let line = line.trim();
+    if line.is_empty() {
+        return Input::Ignore;
+    }
+    if !line.starts_with('/') {
+        return Input::Chat(line.to_string());
+    }
+
+    // split "/message chris how's it going?" into the command, the nick and the rest
+    let mut parts = line.splitn(3, char::is_whitespace);
+    let command = parts.next().unwrap_or("");
+    match command {
+        "/q" => Input::Quit,
+        "/message" | "/msg" | "/m" => {
+            let to = parts.next().unwrap_or("").trim();
+            let text = parts.next().unwrap_or("").trim();
+            if to.is_empty() || text.is_empty() {
+                Input::Usage("usage: /m username text")
+            } else {
+                Input::Private {
+                    to: to.to_string(),
+                    text: text.to_string(),
+                }
+            }
+        }
+        _ => Input::Usage("commands: /m username text (or /message), /q"),
+    }
+}
+
+impl Input {
+    // the packet to send for chat and private messages
+    pub fn packet(&self) -> Option<Value> {
+        match self {
+            Input::Chat(text) => Some(json!({"type": "chat", "message": text})),
+            Input::Private { to, text } => {
+                Some(json!({"type": "private", "to": to, "message": text}))
+            }
+            _ => None,
+        }
+    }
 }
 
 // the screen side of a connection: send packets out, receive lines to show
@@ -68,6 +181,13 @@ pub fn connect(host: &str, port: u16, nick: &str, password: &str) -> io::Result<
     let (incoming_tx, incoming) = mpsc::channel();
 
     let tcp = runtime.block_on(TcpStream::connect((host, port)))?;
+
+    // probe a quiet connection so a dead server gets noticed and the router keeps it open
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(10))
+        .with_retries(3);
+    let _ = SockRef::from(&tcp).set_tcp_keepalive(&keepalive);
 
     match find_ca() {
         Some(ca_path) => {
@@ -209,20 +329,20 @@ pub fn encode_packet(payload: &Value) -> Option<Vec<u8>> {
 }
 
 // turn a server packet into the line to show, None for packets to ignore
-pub fn format_message(message: &Value) -> Option<String> {
+pub fn format_message(message: &Value) -> Option<Line> {
     let nick = message["nick"].as_str().unwrap_or("?");
-    match message["type"].as_str() {
-        Some("chat") => Some(format!(
-            "{}: {}",
-            nick,
-            message["message"].as_str().unwrap_or("")
-        )),
-        Some("join") => Some(format!("*** {} has joined the chat", nick)),
-        Some("leave") => Some(format!("*** {} has left the chat", nick)),
-        Some("error") => Some(format!(
-            "*** {}",
-            message["message"].as_str().unwrap_or("error")
-        )),
-        _ => None,
-    }
+    let text = message["message"].as_str().unwrap_or("");
+    let (text, kind) = match message["type"].as_str() {
+        Some("chat") => (format!("{}: {}", nick, text), Kind::Chat),
+        Some("private") => {
+            let from = message["from"].as_str().unwrap_or("?");
+            let to = message["to"].as_str().unwrap_or("?");
+            (format!("{} -> {}: {}", from, to, text), Kind::Private)
+        }
+        Some("join") => (format!("*** {} has joined the chat", nick), Kind::Notice),
+        Some("leave") => (format!("*** {} has left the chat", nick), Kind::Notice),
+        Some("error") => (format!("*** {}", text), Kind::Notice),
+        _ => return None,
+    };
+    Some(Line { text, kind })
 }

@@ -8,5 +8,6 @@ default-run = "client"
 ratatui = "0.30.2"
 rpassword = "7.5.5"
 serde_json = "1.0.157"
+socket2 = { version = "0.6.7", features = ["all"] }
 tokio = { version = "1.54.1", features = ["rt", "net", "io-util", "sync", "macros", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging", "tls12"] }

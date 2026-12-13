@@ -1,11 +1,12 @@
 use serde_json::{Value, json};
+use socket2::{SockRef, TcpKeepalive};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast::{self, Sender, error::RecvError};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
@@ -19,6 +20,12 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
 // how long a write to one client can take before that client gets dropped
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+// probe a quiet connection after a minute, then every 10 seconds, giving up after 3 misses
+// this notices dead clients, and keeps home routers from forgetting idle connections
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const KEEPALIVE_RETRIES: u32 = 3;
 
 // how many packets a client can fall behind before it gets dropped
 const CHANNEL_SIZE: usize = 100;
@@ -39,8 +46,13 @@ const REFILL_PER_SEC: f64 = 1.0;
 const MAX_MESSAGE_CHARS: usize = 1000;
 const MAX_NICK_CHARS: usize = 32;
 
-// every encoded packet goes out to all joined clients through this channel
-type Packet = Arc<Vec<u8>>;
+// every encoded packet goes out through one channel, private ones say who can see them
+#[derive(Clone)]
+struct Delivery {
+    packet: Arc<Vec<u8>>,
+    // None for everyone, or the sender and recipient of a private message
+    only: Option<(String, String)>,
+}
 
 // nicks currently in the chat, so two clients can't share one
 type Nicks = Arc<Mutex<HashSet<String>>>;
@@ -58,7 +70,7 @@ type IpTable = Arc<Mutex<HashMap<IpAddr, IpState>>>;
 // everything the client tasks share
 #[derive(Clone)]
 struct Shared {
-    sender: Sender<Packet>,
+    sender: Sender<Delivery>,
     password: Arc<Option<String>>,
     nicks: Nicks,
     ips: IpTable,
@@ -119,7 +131,7 @@ async fn main() {
         .expect("bind failed");
     println!("waiting for connection");
 
-    let (sender, _) = broadcast::channel::<Packet>(CHANNEL_SIZE);
+    let (sender, _) = broadcast::channel::<Delivery>(CHANNEL_SIZE);
     let shared = Shared {
         sender,
         password: Arc::new(password),
@@ -146,6 +158,7 @@ async fn main() {
             }
         };
         println!("{}: connected", addr);
+        set_keepalive(&stream);
 
         let shared = shared.clone();
         let acceptor = acceptor.clone();
@@ -197,6 +210,17 @@ fn take_slot(
     })
 }
 
+// turn on tcp keepalive so dead connections get noticed
+fn set_keepalive(stream: &TcpStream) {
+    let keepalive = TcpKeepalive::new()
+        .with_time(KEEPALIVE_IDLE)
+        .with_interval(KEEPALIVE_INTERVAL)
+        .with_retries(KEEPALIVE_RETRIES);
+    if let Err(e) = SockRef::from(stream).set_tcp_keepalive(&keepalive) {
+        println!("could not turn on keepalive: {}", e);
+    }
+}
+
 // read the certificate and key files into a tls acceptor
 fn load_tls(cert_path: &str, key_path: &str) -> TlsAcceptor {
     let certs: Vec<CertificateDer> = CertificateDer::pem_file_iter(cert_path)
@@ -246,11 +270,14 @@ where
     }
     shared.ips.lock().unwrap().entry(ip).or_default().failures = 0;
 
-    // nick has to be something, but not huge
+    // nick has to be something, not huge, and one word so /message can find it
     let nick_chars = nick.chars().count();
-    if nick_chars == 0 || nick_chars > MAX_NICK_CHARS {
+    if nick_chars == 0 || nick_chars > MAX_NICK_CHARS || nick.contains(char::is_whitespace) {
         println!("client {}: bad nick {:?}", id, nick);
-        let line = format!("username must be 1 to {} characters", MAX_NICK_CHARS);
+        let line = format!(
+            "username must be 1 to {} characters with no spaces",
+            MAX_NICK_CHARS
+        );
         send_errors(&mut writer, &[line]).await;
         return;
     }
@@ -269,14 +296,14 @@ where
 
     // subscribe before the join goes out so this client sees its own join
     let mut receiver = shared.sender.subscribe();
-    println!("*** {} has joined the chat", nick);
+    println!("*** {} ({}) has joined the chat", nick, ip);
     broadcast_message(&shared.sender, &json!({"type": "join", "nick": nick}));
 
     let mut limiter = RateLimit::new();
     let mut chunk = [0u8; 4096];
 
     // chat packets that arrived in the same read as the hello
-    let mut notices = handle_packets(&mut buffer, &nick, &shared.sender, &mut limiter);
+    let mut notices = handle_packets(&mut buffer, &nick, &shared, &mut limiter);
 
     loop {
         // tell only this client about anything it did wrong
@@ -290,16 +317,28 @@ where
         // wait for whichever happens first: data from this client or a packet for everyone
         tokio::select! {
             result = reader.read(&mut chunk) => {
-                // 0 bytes or an error (like a connection reset) means the client is gone
+                // 0 bytes means the client hung up, an error means the connection died
                 let n = match result {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
+                    Err(e) => {
+                        println!("client {}: connection lost ({})", id, e.kind());
+                        break;
+                    }
                     Ok(n) => n,
                 };
                 buffer.extend_from_slice(&chunk[..n]);
-                notices = handle_packets(&mut buffer, &nick, &shared.sender, &mut limiter);
+                notices = handle_packets(&mut buffer, &nick, &shared, &mut limiter);
             }
             result = receiver.recv() => match result {
-                Ok(packet) => {
+                Ok(delivery) => {
+                    // private messages only go to the two people in them
+                    if let Some((from, to)) = &delivery.only
+                        && *from != nick
+                        && *to != nick
+                    {
+                        continue;
+                    }
+                    let packet = delivery.packet;
                     // a client that won't take data gets dropped instead of hanging here
                     match timeout(WRITE_TIMEOUT, writer.write_all(&packet)).await {
                         Ok(Ok(())) => {}
@@ -324,7 +363,7 @@ where
     // stop receiving before the leave goes out, then tell everyone else
     drop(receiver);
     shared.nicks.lock().unwrap().remove(&nick);
-    println!("*** {} has left the chat", nick);
+    println!("*** {} ({}) has left the chat", nick, ip);
     broadcast_message(&shared.sender, &json!({"type": "leave", "nick": nick}));
 }
 
@@ -372,16 +411,17 @@ impl RateLimit {
     }
 }
 
-// rebroadcast every complete chat packet in the buffer, returns notices for the sender
+// handle every complete packet in the buffer, returns notices for the sender
 fn handle_packets(
     buffer: &mut Vec<u8>,
     nick: &str,
-    sender: &Sender<Packet>,
+    shared: &Shared,
     limiter: &mut RateLimit,
 ) -> Vec<String> {
     let mut notices = Vec::new();
     while let Some(message) = extract_packet(buffer) {
-        if message["type"] != "chat" {
+        let kind = message["type"].as_str().unwrap_or("");
+        if kind != "chat" && kind != "private" {
             continue;
         }
         let text = message["message"].as_str().unwrap_or("");
@@ -399,11 +439,31 @@ fn handle_packets(
             }
             continue;
         }
-        println!("{}: {}", nick, text);
-        broadcast_message(
-            sender,
-            &json!({"type": "chat", "nick": nick, "message": text}),
-        );
+
+        if kind == "chat" {
+            println!("{}: {}", nick, text);
+            broadcast_message(
+                &shared.sender,
+                &json!({"type": "chat", "nick": nick, "message": text}),
+            );
+            continue;
+        }
+
+        // private message: the recipient has to be in the chat right now
+        let to = message["to"].as_str().unwrap_or("").trim();
+        if !shared.nicks.lock().unwrap().contains(to) {
+            notices.push(format!("no user named {} is in the chat", to));
+            continue;
+        }
+
+        println!("{} -> {}: {}", nick, to, text);
+        let payload = json!({"type": "private", "from": nick, "to": to, "message": text});
+        if let Some(packet) = encode_packet(&payload) {
+            let _ = shared.sender.send(Delivery {
+                packet: Arc::new(packet),
+                only: Some((nick.to_string(), to.to_string())),
+            });
+        }
     }
     notices
 }
@@ -437,10 +497,13 @@ async fn read_packet<R: AsyncRead + Unpin>(reader: &mut R, buffer: &mut Vec<u8>)
 }
 
 // encode once and hand it to every subscribed client
-fn broadcast_message(sender: &Sender<Packet>, payload: &Value) {
+fn broadcast_message(sender: &Sender<Delivery>, payload: &Value) {
     if let Some(packet) = encode_packet(payload) {
         // an error only means nobody is subscribed right now
-        let _ = sender.send(Arc::new(packet));
+        let _ = sender.send(Delivery {
+            packet: Arc::new(packet),
+            only: None,
+        });
     }
 }
 

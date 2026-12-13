@@ -33,6 +33,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .push(DnType::CommonName, names[0].clone());
     server_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    // strict clients (like python 3.13) want to see which ca key signed this
+    server_params.use_authority_key_identifier_extension = true;
     let server_key = KeyPair::generate()?;
     let issuer = Issuer::new(ca_params, ca_key);
     let server_cert = server_params.signed_by(&server_key, &issuer)?;

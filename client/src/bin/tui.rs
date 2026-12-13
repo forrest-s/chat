@@ -1,4 +1,6 @@
-use client::{ChatSender, Incoming, connect};
+use client::{
+    ChatSender, Incoming, Input, Kind, Line as ChatLine, connect, parse_args, parse_input,
+};
 use ratatui::{
     DefaultTerminal, Frame,
     crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
@@ -7,58 +9,63 @@ use ratatui::{
     text::Line,
     widgets::{Block, List, ListItem, Paragraph},
 };
-use serde_json::json;
-use std::env;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 struct App {
     nick: String,
     input: String,
-    messages: Vec<String>,
+    messages: Vec<ChatLine>,
     connected: bool,
 }
 
-fn main() -> std::io::Result<()> {
-    // nick, host and port are required
-    let args: Vec<String> = env::args().collect();
-    if args.len() != 4 {
-        eprintln!("usage: tui nick host port");
-        std::process::exit(1);
+impl App {
+    // a line from this client, not the server, shown like a server notice
+    fn notice(&mut self, text: &str) {
+        self.messages.push(ChatLine {
+            text: format!("*** {}", text),
+            kind: Kind::Notice,
+        });
     }
-    let nick = args[1].clone();
-    let host = &args[2];
-    let port: u16 = args[3].parse().expect("port must be a number");
+}
+
+fn main() -> std::io::Result<()> {
+    // nick, host and port, with defaults for anything left out
+    let args = parse_args("tui");
+    let nick = args.nick;
 
     // ask before the tui takes over the screen, just press enter if the server has no password
     let password = rpassword::prompt_password("password (enter for none): ")?;
 
     // connect and say hello, tls is used when a ca.pem is found
     // a server without passwords ignores the extra field
-    let connection = match connect(host, port, &nick, &password) {
+    let connection = match connect(&args.host, args.port, &nick, &password) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("could not connect: {}", e);
             std::process::exit(1);
         }
     };
-    let first_line = if connection.encrypted {
-        "*** encrypted connection"
-    } else {
-        "*** not encrypted, no ca.pem found"
-    };
-
-    let app = App {
+    let mut app = App {
         nick,
         input: String::new(),
-        messages: vec![first_line.to_string()],
+        messages: Vec::new(),
         connected: true,
     };
+    if connection.encrypted {
+        app.notice("encrypted connection");
+    } else {
+        app.notice("not encrypted, no ca.pem found");
+    }
 
     let terminal = ratatui::init();
     let result = run(terminal, app, &connection.sender, &connection.incoming);
     ratatui::restore();
-    result
+
+    // the tui screen is gone now, so say why it closed in the normal terminal
+    let reason = result?;
+    println!("left chat: {}", reason);
+    Ok(())
 }
 
 fn run(
@@ -66,14 +73,14 @@ fn run(
     mut app: App,
     sender: &ChatSender,
     incoming: &Receiver<Incoming>,
-) -> std::io::Result<()> {
+) -> std::io::Result<&'static str> {
     loop {
         // move anything the server sent onto the screen
         while let Ok(item) = incoming.try_recv() {
             match item {
                 Incoming::Message(line) => app.messages.push(line),
                 Incoming::Disconnected => {
-                    app.messages.push("*** server disconnected".to_string());
+                    app.notice("server disconnected");
                     app.connected = false;
                 }
             }
@@ -94,23 +101,30 @@ fn run(
         }
 
         match key.code {
-            KeyCode::Esc => return Ok(()),
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return Ok(()),
+            KeyCode::Esc => return Ok("Esc pressed"),
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return Ok("Ctrl+C pressed");
+            }
             KeyCode::Char(c) => app.input.push(c),
             KeyCode::Backspace => {
                 app.input.pop();
             }
             KeyCode::Enter => {
-                let line = app.input.trim().to_string();
+                let input = parse_input(&app.input);
                 app.input.clear();
-                if line == "/q" {
-                    return Ok(());
-                } else if line.starts_with('/') || line.is_empty() {
-                    // other / commands are skipped like in the python client
-                } else if !app.connected {
-                    app.messages.push("*** not connected, message not sent".to_string());
-                } else if !sender.send(json!({"type": "chat", "message": line})) {
-                    app.messages.push("*** message too long, not sent".to_string());
+                match &input {
+                    Input::Quit => return Ok("/q typed"),
+                    Input::Usage(help) => app.notice(help),
+                    Input::Ignore => {}
+                    Input::Chat(_) | Input::Private { .. } => {
+                        if !app.connected {
+                            app.notice("not connected, message not sent");
+                        } else if let Some(packet) = input.packet()
+                            && !sender.send(packet)
+                        {
+                            app.notice("message too long, not sent");
+                        }
+                    }
                 }
             }
             _ => {}
@@ -132,15 +146,16 @@ fn draw(frame: &mut Frame, app: &App) {
     let items: Vec<ListItem> = app.messages[start..]
         .iter()
         .map(|m| {
-            // server notices in yellow, your own messages in cyan
-            let style = if m.starts_with("***") {
-                Style::new().fg(Color::Yellow)
-            } else if m.starts_with(&format!("{}: ", app.nick)) {
-                Style::new().fg(Color::Cyan)
-            } else {
-                Style::new()
+            // notices in yellow, private messages in magenta, your own messages in cyan
+            let style = match m.kind {
+                Kind::Notice => Style::new().fg(Color::Yellow),
+                Kind::Private => Style::new().fg(Color::Magenta),
+                Kind::Chat if m.text.starts_with(&format!("{}: ", app.nick)) => {
+                    Style::new().fg(Color::Cyan)
+                }
+                Kind::Chat => Style::new(),
             };
-            ListItem::new(m.as_str()).style(style)
+            ListItem::new(m.text.as_str()).style(style)
         })
         .collect();
     frame.render_widget(List::new(items).block(Block::bordered().title(" Chat ")), chat_area);
@@ -156,6 +171,6 @@ fn draw(frame: &mut Frame, app: &App) {
         input_area.y + 1,
     ));
 
-    let help = Line::from(" Enter: send   /q or Esc: quit").dark_gray();
+    let help = Line::from(" Enter: send   /m username text: private   /q or Esc: quit").dark_gray();
     frame.render_widget(help, help_area);
 }
