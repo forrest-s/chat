@@ -6,7 +6,7 @@ use ratatui::{
     crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     layout::{Constraint, Layout, Position},
     style::{Color, Style, Stylize},
-    text::Line,
+    text::{Line, Span},
     widgets::{Block, List, ListItem, Paragraph},
 };
 use std::sync::mpsc::Receiver;
@@ -22,10 +22,7 @@ struct App {
 impl App {
     // a line from this client, not the server, shown like a server notice
     fn notice(&mut self, text: &str) {
-        self.messages.push(ChatLine {
-            text: format!("*** {}", text),
-            kind: Kind::Notice,
-        });
+        self.messages.push(ChatLine::notice(format!("*** {}", text)));
     }
 }
 
@@ -146,16 +143,23 @@ fn draw(frame: &mut Frame, app: &App) {
     let items: Vec<ListItem> = app.messages[start..]
         .iter()
         .map(|m| {
-            // notices in yellow, private messages in magenta, your own messages in cyan
-            let style = match m.kind {
-                Kind::Notice => Style::new().fg(Color::Yellow),
-                Kind::Private => Style::new().fg(Color::Magenta),
-                Kind::Chat if m.text.starts_with(&format!("{}: ", app.nick)) => {
-                    Style::new().fg(Color::Cyan)
-                }
-                Kind::Chat => Style::new(),
+            // your name is cyan everywhere, the rest is white in chat and magenta in private
+            let white = Style::new();
+            let private = Style::new().fg(Color::Magenta);
+            let line = match m.kind {
+                Kind::Notice => Line::styled(m.text.as_str(), Style::new().fg(Color::Yellow)),
+                Kind::Chat => Line::from(vec![
+                    Span::styled(m.from.as_str(), name_style(&m.from, &app.nick, white)),
+                    Span::styled(format!(": {}", m.body), white),
+                ]),
+                Kind::Private => Line::from(vec![
+                    Span::styled(m.from.as_str(), name_style(&m.from, &app.nick, private)),
+                    Span::styled(" -> ", private),
+                    Span::styled(m.to.as_str(), name_style(&m.to, &app.nick, private)),
+                    Span::styled(format!(": {}", m.body), private),
+                ]),
             };
-            ListItem::new(m.text.as_str()).style(style)
+            ListItem::new(line)
         })
         .collect();
     frame.render_widget(List::new(items).block(Block::bordered().title(" Chat ")), chat_area);
@@ -173,4 +177,13 @@ fn draw(frame: &mut Frame, app: &App) {
 
     let help = Line::from(" Enter: send   /m username text: private   /q or Esc: quit").dark_gray();
     frame.render_widget(help, help_area);
+}
+
+// your name is always cyan, anyone else's name matches the rest of the line
+fn name_style(name: &str, me: &str, others: Style) -> Style {
+    if name == me {
+        Style::new().fg(Color::Cyan)
+    } else {
+        others
+    }
 }

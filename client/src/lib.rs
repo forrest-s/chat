@@ -67,10 +67,27 @@ pub enum Incoming {
     Disconnected,
 }
 
-// one line to show, and what kind it is so the tui can color it
+// one line to show, with its parts kept separate so the tui can color each name
 pub struct Line {
     pub text: String,
     pub kind: Kind,
+    // who sent it, who it went to (private only), and the message itself
+    pub from: String,
+    pub to: String,
+    pub body: String,
+}
+
+impl Line {
+    // a notice line with no sender, like joins, leaves and errors
+    pub fn notice(text: String) -> Self {
+        Line {
+            text,
+            kind: Kind::Notice,
+            from: String::new(),
+            to: String::new(),
+            body: String::new(),
+        }
+    }
 }
 
 #[derive(PartialEq)]
@@ -331,18 +348,30 @@ pub fn encode_packet(payload: &Value) -> Option<Vec<u8>> {
 // turn a server packet into the line to show, None for packets to ignore
 pub fn format_message(message: &Value) -> Option<Line> {
     let nick = message["nick"].as_str().unwrap_or("?");
-    let text = message["message"].as_str().unwrap_or("");
-    let (text, kind) = match message["type"].as_str() {
-        Some("chat") => (format!("{}: {}", nick, text), Kind::Chat),
+    let body = message["message"].as_str().unwrap_or("");
+    let line = match message["type"].as_str() {
+        Some("chat") => Line {
+            text: format!("{}: {}", nick, body),
+            kind: Kind::Chat,
+            from: nick.to_string(),
+            to: String::new(),
+            body: body.to_string(),
+        },
         Some("private") => {
             let from = message["from"].as_str().unwrap_or("?");
             let to = message["to"].as_str().unwrap_or("?");
-            (format!("{} -> {}: {}", from, to, text), Kind::Private)
+            Line {
+                text: format!("{} -> {}: {}", from, to, body),
+                kind: Kind::Private,
+                from: from.to_string(),
+                to: to.to_string(),
+                body: body.to_string(),
+            }
         }
-        Some("join") => (format!("*** {} has joined the chat", nick), Kind::Notice),
-        Some("leave") => (format!("*** {} has left the chat", nick), Kind::Notice),
-        Some("error") => (format!("*** {}", text), Kind::Notice),
+        Some("join") => Line::notice(format!("*** {} has joined the chat", nick)),
+        Some("leave") => Line::notice(format!("*** {} has left the chat", nick)),
+        Some("error") => Line::notice(format!("*** {}", body)),
         _ => return None,
     };
-    Some(Line { text, kind })
+    Some(line)
 }
