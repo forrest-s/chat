@@ -11,10 +11,19 @@ jobs:
             "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
 
       - run: cargo test --workspace
       - run: cargo build --release -p async_server
+
+      # the browser client: trunk builds web/dist, packed up for chat-deploy to unpack into /var/www/chat
+      - name: Build the browser client
+        run: |
+          cargo install trunk --locked
+          cd web && trunk build --release
+          tar -C dist --exclude=.trunk-lock -czf ../web.tar.gz .
 
       - name: Set up SSH
         run: |
@@ -25,5 +34,5 @@ jobs:
 
       - name: Upload and restart
         run: |
-          scp target/release/async_server target/release/chat_admin deploy@${{ secrets.DEPLOY_HOST }}:incoming/
+          scp target/release/async_server target/release/chat_admin web.tar.gz deploy@${{ secrets.DEPLOY_HOST }}:incoming/
           ssh deploy@${{ secrets.DEPLOY_HOST }} sudo -n /usr/local/bin/chat-deploy

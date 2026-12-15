@@ -1,3 +1,5 @@
 [workspace]
-members = ["server", "client"]
+members = ["server", "client", "chat_core", "web"]
+# plain cargo build skips the browser client, it's built with trunk
+default-members = ["server", "client", "chat_core"]
 resolver = "3"

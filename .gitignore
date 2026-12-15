@@ -25,3 +25,5 @@ rustc-ice-*.txt
 
 certs/
 data/
+# trunk builds the browser client here
+web/dist/

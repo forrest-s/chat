@@ -463,8 +463,10 @@ async fn handle_client<T: Transport>(id: u64, ip: IpAddr, mut transport: T, shar
                 }
             },
             // an admin kicked or banned this user, or they logged in somewhere else
+            // final tells the browser client not to reconnect on its own
             Some(reason) = kick_receiver.recv() => {
-                send_errors(&mut transport, &[reason]).await;
+                let packet = json!({"type": "error", "message": reason, "final": true});
+                send_packet(&mut transport, &packet).await;
                 break;
             }
             result = receiver.recv() => match result {

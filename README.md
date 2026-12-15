@@ -1,6 +1,6 @@
 # chat
 
-A multi-user chat server and terminal clients written in Rust. Messages are encrypted with TLS, people log in with their own accounts, and new accounts need an invite code.
+A multi-user chat server, terminal clients, and MIM (Modest Instant Messenger), a browser client, all written in Rust. Messages are encrypted with TLS, people log in with their own accounts, and new accounts need an invite code.
 
 ```
 ╭ Users (3) ─────────╮╭ Chat ────────────────────────────╮╭ Rooms (2) ─────────╮
@@ -25,7 +25,8 @@ A multi-user chat server and terminal clients written in Rust. Messages are encr
 - Accounts with argon2 password hashes, sign up by invite code only
 - Admin commands: `/invite`, `/kick`, `/ban`, `/unban`, with invite links for the browser
 - Up to 10 guests without accounts, `guest_1` to `guest_10`
-- WebSockets for a browser client, behind Caddy for HTTPS
+- MIM, a browser client in Leptos at https://chat.modestmightweb.com, made for phones first, with a dark and a light theme
+- WebSockets for the browser client, behind Caddy for HTTPS
 - Terminal UI with everyone and their room on the left, the rooms on the right, scrolling, Tab between boxes and a character counter
 - Limits on connections, message rate, message length and failed logins
 - TCP keepalive, so dead connections are noticed and idle ones stay open
@@ -43,12 +44,16 @@ chat/
 │       └── bin/
 │           ├── chat_admin.rs   manage accounts from the command line
 │           └── gen_cert.rs     make the TLS certificates
-├── deploy/Caddyfile        HTTPS and the browser client in front of the server
-└── client/                 package client
-    └── src/
-        ├── lib.rs          connection, packets and commands shared by both clients
-        ├── main.rs         plain terminal client
-        └── bin/tui.rs      terminal UI client (ratatui)
+├── client/                 package client
+│   └── src/
+│       ├── lib.rs          connection and packets for both terminal clients
+│       ├── main.rs         plain terminal client
+│       └── bin/tui.rs      terminal UI client (ratatui)
+├── chat_core/              commands, help text and packet-to-line code every client shares
+├── web/                    MIM, the browser client (Leptos, built with trunk)
+│   ├── src/                app.rs (screens), net.rs (websocket, reconnecting), state.rs
+│   ├── index.html, style.css, Trunk.toml
+└── deploy/                 Caddyfile and VM-SETUP.md, the steps for the VM
 ```
 
 ## Running it locally
@@ -91,6 +96,26 @@ Without `localhost`, `cargo chat` connects to the deployed server at chat.modest
 | `cargo gen_cert ...` | `cargo run -p async_server --bin gen_cert -- ...` |
 
 Its `CHAT_CA` points at `certs/remote-ca.pem`, the certificate of the deployed server, which isn't in the repo. That's why local testing sets `CHAT_CA` itself.
+
+## The browser client
+
+Once, to set up:
+
+```
+rustup target add wasm32-unknown-unknown
+cargo install trunk --locked
+```
+
+Then with `cargo run_server` running in another terminal:
+
+```
+cd web
+trunk serve
+```
+
+Open http://127.0.0.1:8080. Trunk rebuilds on every save and passes `/ws` to the local server, the way Caddy does on the VM. `trunk build --release` makes the finished page in `web/dist/`.
+
+Plain `cargo build` skips the web crate, since it only makes sense built for WebAssembly. `cargo clippy --workspace` still checks it.
 
 ## Joining with an invite
 
@@ -164,7 +189,7 @@ Every packet is a 2-byte big-endian length followed by UTF-8 JSON. Over a WebSoc
 | server | `{"type": "enter", "nick": ..., "room": ...}`, `{"type": "exit", "nick": ..., "room": ...}` (to that room) |
 | server | `{"type": "chat", "nick": ..., "message": ..., "room": ...}` (to that room) |
 | server | `{"type": "private", "from": ..., "to": ..., "message": ...}` |
-| server | `{"type": "error", "message": ...}` (errors and notices for one client) |
+| server | `{"type": "error", "message": ...}` (errors and notices for one client, with `"final": true` when the server is about to disconnect you for a kick, ban or newer login) |
 
 Room commands go as `command` packets: `join` with the room as `target`, `leave` and `rooms`. Clients that don't know about rooms stay in `#lobby` and see only its chat.
 
