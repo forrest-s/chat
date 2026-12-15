@@ -16,6 +16,9 @@ use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
+// longest message the server accepts, in characters, keep in step with the server
+pub const MAX_MESSAGE_CHARS: usize = 1000;
+
 // where clients connect when no host or port is given
 pub const DEFAULT_HOST: &str = "chat.modestmightweb.com";
 pub const DEFAULT_PORT: u16 = 3490;
@@ -43,7 +46,10 @@ pub fn parse_args(program: &str) -> Args {
         Some(n) => n.clone(),
         None => from_env.unwrap_or_else(|| usage(program)),
     };
-    let host = args.get(1).cloned().unwrap_or_else(|| DEFAULT_HOST.to_string());
+    let host = args
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| DEFAULT_HOST.to_string());
     let port = match args.get(2) {
         Some(p) => p.parse().unwrap_or_else(|_| {
             eprintln!("port must be a number");
@@ -57,13 +63,18 @@ pub fn parse_args(program: &str) -> Args {
 fn usage(program: &str) -> ! {
     eprintln!("usage: {} [username] [host] [port]", program);
     eprintln!("  username defaults to the CHAT_USERNAME environment variable");
-    eprintln!("  host defaults to {}, port to {}", DEFAULT_HOST, DEFAULT_PORT);
+    eprintln!(
+        "  host defaults to {}, port to {}",
+        DEFAULT_HOST, DEFAULT_PORT
+    );
     std::process::exit(1);
 }
 
 // what the network thread hands to the screen
 pub enum Incoming {
     Message(Line),
+    // everyone in the chat, sent once right after joining
+    Users(Vec<String>),
     Disconnected,
 }
 
@@ -95,6 +106,9 @@ pub enum Kind {
     Chat,
     Private,
     Notice,
+    // joins and leaves are notices too, kept apart so the user list can follow them
+    Join,
+    Leave,
 }
 
 // what a line typed by the user means
@@ -138,6 +152,14 @@ pub fn parse_input(line: &str) -> Input {
 }
 
 impl Input {
+    // characters in the part the server counts against the limit
+    pub fn message_chars(&self) -> usize {
+        match self {
+            Input::Chat(text) | Input::Private { text, .. } => text.chars().count(),
+            _ => 0,
+        }
+    }
+
     // the packet to send for chat and private messages
     pub fn packet(&self) -> Option<Value> {
         match self {
@@ -295,6 +317,21 @@ async fn run_network<S>(
                 };
                 buffer.extend_from_slice(&chunk[..n]);
                 while let Some(message) = extract_packet(&mut buffer) {
+                    // the user list isn't a line to show, it goes to the screen on its own
+                    if message["type"] == "users" {
+                        let users = message["nicks"]
+                            .as_array()
+                            .map(|list| {
+                                list.iter()
+                                    .filter_map(|n| n.as_str().map(String::from))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if incoming.send(Incoming::Users(users)).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
                     if let Some(line) = format_message(&message) {
                         // the screen closed, nothing left to do
                         if incoming.send(Incoming::Message(line)).is_err() {
@@ -368,8 +405,16 @@ pub fn format_message(message: &Value) -> Option<Line> {
                 body: body.to_string(),
             }
         }
-        Some("join") => Line::notice(format!("*** {} has joined the chat", nick)),
-        Some("leave") => Line::notice(format!("*** {} has left the chat", nick)),
+        Some("join") => Line {
+            from: nick.to_string(),
+            kind: Kind::Join,
+            ..Line::notice(format!("*** {} has joined the chat", nick))
+        },
+        Some("leave") => Line {
+            from: nick.to_string(),
+            kind: Kind::Leave,
+            ..Line::notice(format!("*** {} has left the chat", nick))
+        },
         Some("error") => Line::notice(format!("*** {}", body)),
         _ => return None,
     };

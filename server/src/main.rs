@@ -296,6 +296,14 @@ where
 
     // subscribe before the join goes out so this client sees its own join
     let mut receiver = shared.sender.subscribe();
+
+    // tell the new client who is already here, taken after subscribing so no join is missed
+    let mut users: Vec<String> = shared.nicks.lock().unwrap().iter().cloned().collect();
+    users.sort();
+    if !send_packet(&mut writer, &json!({"type": "users", "nicks": users})).await {
+        shared.nicks.lock().unwrap().remove(&nick);
+        return;
+    }
     println!("*** {} ({}) has joined the chat", nick, ip);
     broadcast_message(&shared.sender, &json!({"type": "join", "nick": nick}));
 
@@ -455,7 +463,6 @@ fn handle_packets(
             notices.push(format!("no user named {} is in the chat", to));
             continue;
         }
-
         println!("{} -> {}: {}", nick, to, text);
         let payload = json!({"type": "private", "from": nick, "to": to, "message": text});
         if let Some(packet) = encode_packet(&payload) {
@@ -471,12 +478,21 @@ fn handle_packets(
 // send error lines to one client, false if the write failed or took too long
 async fn send_errors<W: AsyncWrite + Unpin>(writer: &mut W, lines: &[String]) -> bool {
     for text in lines {
-        if let Some(packet) = encode_packet(&json!({"type": "error", "message": text})) {
-            match timeout(WRITE_TIMEOUT, writer.write_all(&packet)).await {
-                Ok(Ok(())) => {}
-                _ => return false,
-            }
+        if !send_packet(writer, &json!({"type": "error", "message": text})).await {
+            return false;
         }
+    }
+    true
+}
+
+// send one packet to one client, false if the write failed or took too long
+async fn send_packet<W: AsyncWrite + Unpin>(writer: &mut W, payload: &Value) -> bool {
+    let Some(packet) = encode_packet(payload) else {
+        return true;
+    };
+    match timeout(WRITE_TIMEOUT, writer.write_all(&packet)).await {
+        Ok(Ok(())) => {}
+        _ => return false,
     }
     let _ = writer.flush().await;
     true

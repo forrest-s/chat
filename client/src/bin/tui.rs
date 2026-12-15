@@ -1,28 +1,95 @@
 use client::{
-    ChatSender, Incoming, Input, Kind, Line as ChatLine, connect, parse_args, parse_input,
+    ChatSender, Incoming, Input, Kind, Line as ChatLine, MAX_MESSAGE_CHARS, connect, parse_args,
+    parse_input,
 };
 use ratatui::{
     DefaultTerminal, Frame,
     crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
-    layout::{Constraint, Layout, Position},
+    layout::{Constraint, Layout, Margin, Position},
     style::{Color, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, List, ListItem, Paragraph},
+    widgets::{
+        Block, BorderType, List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarOrientation,
+        ScrollbarState,
+    },
 };
+use std::collections::BTreeSet;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
+// width of the users column, and the narrowest window that still shows it
+const USERS_WIDTH: u16 = 22;
+const MIN_WIDTH_FOR_USERS: u16 = 60;
+
+// which box Tab has moved to
+#[derive(PartialEq, Clone, Copy)]
+enum Focus {
+    Input,
+    Chat,
+    Users,
+}
+
 struct App {
     nick: String,
+    focus: Focus,
+    // highlighted row in the users column, you're row 0
+    selected_user: usize,
     input: String,
     messages: Vec<ChatLine>,
+    // everyone in the chat, sorted, kept up to date from joins and leaves
+    users: BTreeSet<String>,
+    // how many lines up from the newest message, 0 means following the latest
+    scroll: usize,
     connected: bool,
 }
 
 impl App {
     // a line from this client, not the server, shown like a server notice
     fn notice(&mut self, text: &str) {
-        self.messages.push(ChatLine::notice(format!("*** {}", text)));
+        self.add(ChatLine::notice(format!("*** {}", text)));
+    }
+
+    // users in the order they're drawn: you first, then everyone else
+    fn user_rows(&self) -> Vec<String> {
+        let mut rows = Vec::new();
+        if self.users.contains(&self.nick) {
+            rows.push(self.nick.clone());
+        }
+        rows.extend(self.users.iter().filter(|u| **u != self.nick).cloned());
+        rows
+    }
+
+    // move focus forward or back, skipping the users column when it's hidden
+    fn cycle_focus(&mut self, forward: bool, users_shown: bool) {
+        let order: &[Focus] = if users_shown {
+            &[Focus::Input, Focus::Chat, Focus::Users]
+        } else {
+            &[Focus::Input, Focus::Chat]
+        };
+        let at = order.iter().position(|f| *f == self.focus).unwrap_or(0);
+        let next = if forward {
+            (at + 1) % order.len()
+        } else {
+            (at + order.len() - 1) % order.len()
+        };
+        self.focus = order[next];
+    }
+
+    // add a line, staying in place if you've scrolled up to read older messages
+    fn add(&mut self, line: ChatLine) {
+        match line.kind {
+            Kind::Join => {
+                self.users.insert(line.from.clone());
+            }
+            Kind::Leave => {
+                self.users.remove(&line.from);
+            }
+            _ => {}
+        }
+        self.messages.push(line);
+        if self.scroll > 0 {
+            self.scroll += 1;
+        }
     }
 }
 
@@ -45,8 +112,12 @@ fn main() -> std::io::Result<()> {
     };
     let mut app = App {
         nick,
+        focus: Focus::Input,
+        selected_user: 0,
         input: String::new(),
         messages: Vec::new(),
+        users: BTreeSet::new(),
+        scroll: 0,
         connected: true,
     };
     if connection.encrypted {
@@ -75,15 +146,17 @@ fn run(
         // move anything the server sent onto the screen
         while let Ok(item) = incoming.try_recv() {
             match item {
-                Incoming::Message(line) => app.messages.push(line),
+                Incoming::Message(line) => app.add(line),
+                Incoming::Users(users) => app.users = users.into_iter().collect(),
                 Incoming::Disconnected => {
                     app.notice("server disconnected");
+                    app.users.clear();
                     app.connected = false;
                 }
             }
         }
 
-        terminal.draw(|frame| draw(frame, &app))?;
+        terminal.draw(|frame| draw(frame, &mut app))?;
 
         // wait a little for a key so new messages still show up while you're idle
         if !event::poll(Duration::from_millis(50))? {
@@ -97,86 +170,267 @@ fn run(
             continue;
         }
 
+        // one page is the chat box height, less a line so you keep some context
+        let size = terminal.size()?;
+        let page = (size.height as usize).saturating_sub(8).max(1);
+        let users_shown = size.width >= MIN_WIDTH_FOR_USERS;
+
+        // keys that work the same in every box
         match key.code {
-            KeyCode::Esc => return Ok("Esc pressed"),
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 return Ok("Ctrl+C pressed");
             }
-            KeyCode::Char(c) => app.input.push(c),
-            KeyCode::Backspace => {
-                app.input.pop();
+            KeyCode::Tab => {
+                app.cycle_focus(true, users_shown);
+                continue;
             }
-            KeyCode::Enter => {
-                let input = parse_input(&app.input);
-                app.input.clear();
-                match &input {
-                    Input::Quit => return Ok("/q typed"),
-                    Input::Usage(help) => app.notice(help),
-                    Input::Ignore => {}
-                    Input::Chat(_) | Input::Private { .. } => {
-                        if !app.connected {
-                            app.notice("not connected, message not sent");
-                        } else if let Some(packet) = input.packet()
-                            && !sender.send(packet)
-                        {
-                            app.notice("message too long, not sent");
+            KeyCode::BackTab => {
+                app.cycle_focus(false, users_shown);
+                continue;
+            }
+            KeyCode::PageUp => {
+                app.scroll += page;
+                continue;
+            }
+            KeyCode::PageDown => {
+                app.scroll = app.scroll.saturating_sub(page);
+                continue;
+            }
+            // esc backs out to the input box first, and quits from there
+            KeyCode::Esc if app.focus != Focus::Input => {
+                app.focus = Focus::Input;
+                continue;
+            }
+            KeyCode::Esc => return Ok("Esc pressed"),
+            // typing anywhere goes to the input box
+            KeyCode::Char(c) => {
+                app.focus = Focus::Input;
+                app.input.push(c);
+                continue;
+            }
+            _ => {}
+        }
+
+        // keys that depend on which box has focus
+        match app.focus {
+            Focus::Chat => match key.code {
+                KeyCode::Up => app.scroll += 1,
+                KeyCode::Down => app.scroll = app.scroll.saturating_sub(1),
+                KeyCode::Home => app.scroll = usize::MAX,
+                KeyCode::End => app.scroll = 0,
+                _ => {}
+            },
+            Focus::Users => {
+                let rows = app.user_rows();
+                match key.code {
+                    KeyCode::Up => app.selected_user = app.selected_user.saturating_sub(1),
+                    KeyCode::Down => {
+                        app.selected_user =
+                            (app.selected_user + 1).min(rows.len().saturating_sub(1))
+                    }
+                    // start a private message to the highlighted user
+                    KeyCode::Enter => {
+                        if let Some(name) = rows.get(app.selected_user) {
+                            app.input = format!("/m {} ", name);
+                            app.focus = Focus::Input;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Focus::Input => match key.code {
+                KeyCode::Backspace => {
+                    app.input.pop();
+                }
+                KeyCode::Enter => {
+                    let input = parse_input(&app.input);
+                    // over the limit: keep the text so it can be trimmed instead of lost
+                    if input.message_chars() > MAX_MESSAGE_CHARS {
+                        app.notice(&format!(
+                            "message too long, the limit is {} characters",
+                            MAX_MESSAGE_CHARS
+                        ));
+                        continue;
+                    }
+                    app.input.clear();
+                    // sending something jumps back to the newest messages
+                    app.scroll = 0;
+                    match &input {
+                        Input::Quit => return Ok("/q typed"),
+                        Input::Usage(help) => app.notice(help),
+                        Input::Ignore => {}
+                        Input::Chat(_) | Input::Private { .. } => {
+                            if !app.connected {
+                                app.notice("not connected, message not sent");
+                            } else if let Some(packet) = input.packet()
+                                && !sender.send(packet)
+                            {
+                                app.notice("message too long, not sent");
+                            }
                         }
                     }
                 }
-            }
-            _ => {}
+                _ => {}
+            },
         }
     }
 }
 
-fn draw(frame: &mut Frame, app: &App) {
-    let [chat_area, input_area, help_area] = Layout::vertical([
-        Constraint::Min(3),
+fn draw(frame: &mut Frame, app: &mut App) {
+    let [main_area, input_area, help_area] = Layout::vertical([
+        Constraint::Min(5),
         Constraint::Length(3),
         Constraint::Length(1),
     ])
         .areas(frame.area());
 
-    // only the newest messages that fit inside the box
-    let rows = chat_area.height.saturating_sub(2) as usize;
-    let start = app.messages.len().saturating_sub(rows);
-    let items: Vec<ListItem> = app.messages[start..]
-        .iter()
-        .map(|m| {
-            // your name is cyan everywhere, the rest is white in chat and magenta in private
-            let white = Style::new();
-            let private = Style::new().fg(Color::Magenta);
-            let line = match m.kind {
-                Kind::Notice => Line::styled(m.text.as_str(), Style::new().fg(Color::Yellow)),
-                Kind::Chat => Line::from(vec![
-                    Span::styled(m.from.as_str(), name_style(&m.from, &app.nick, white)),
-                    Span::styled(format!(": {}", m.body), white),
-                ]),
-                Kind::Private => Line::from(vec![
-                    Span::styled(m.from.as_str(), name_style(&m.from, &app.nick, private)),
-                    Span::styled(" -> ", private),
-                    Span::styled(m.to.as_str(), name_style(&m.to, &app.nick, private)),
-                    Span::styled(format!(": {}", m.body), private),
-                ]),
-            };
-            ListItem::new(line)
-        })
-        .collect();
-    frame.render_widget(List::new(items).block(Block::bordered().title(" Chat ")), chat_area);
+    // users on the left when there's room, chat takes the rest
+    let chat_area = if main_area.width >= MIN_WIDTH_FOR_USERS {
+        let [users_area, chat_area] =
+            Layout::horizontal([Constraint::Length(USERS_WIDTH), Constraint::Min(20)])
+                .areas(main_area);
+        draw_users(frame, app, users_area);
+        chat_area
+    } else {
+        main_area
+    };
+    draw_chat(frame, app, chat_area);
 
-    let input = Paragraph::new(app.input.as_str())
-        .block(Block::bordered().title(format!(" {} ", app.nick)));
+    // username with a character count, yellow near the limit and red over it
+    let used = parse_input(&app.input).message_chars();
+    let count_style = if used > MAX_MESSAGE_CHARS {
+        Style::new().fg(Color::Red)
+    } else if used * 10 >= MAX_MESSAGE_CHARS * 9 {
+        Style::new().fg(Color::Yellow)
+    } else {
+        Style::new()
+    };
+    let input_title = Line::from(vec![
+        Span::raw(format!(" {} ", app.nick)),
+        Span::styled(format!("({}/{})", used, MAX_MESSAGE_CHARS), count_style),
+        Span::raw(" "),
+    ]);
+    let input_block = rounded(input_title, app.focus == Focus::Input);
+    let input = Paragraph::new(app.input.as_str()).block(input_block);
     frame.render_widget(input, input_area);
 
-    // put the blinking cursor at the end of what you've typed
-    let x = input_area.x + 1 + app.input.chars().count() as u16;
-    frame.set_cursor_position(Position::new(
-        x.min(input_area.right().saturating_sub(2)),
-        input_area.y + 1,
-    ));
+    // the blinking cursor only shows while typing
+    if app.focus == Focus::Input {
+        let x = input_area.x + 1 + app.input.chars().count() as u16;
+        frame.set_cursor_position(Position::new(
+            x.min(input_area.right().saturating_sub(2)),
+            input_area.y + 1,
+        ));
+    }
 
-    let help = Line::from(" Enter: send   /m username text: private   /q or Esc: quit").dark_gray();
-    frame.render_widget(help, help_area);
+    // help for whichever box has focus
+    let help = match app.focus {
+        Focus::Input => " Enter: send  /m username text: private  Tab: switch box  Esc: quit",
+        Focus::Chat => {
+            " ↑/↓ PgUp/PgDn: scroll  Home/End: oldest/newest  Tab: switch box  Esc: back"
+        }
+        Focus::Users => " ↑/↓: pick  Enter: private message  Tab: switch box  Esc: back",
+    };
+    frame.render_widget(Line::from(help).dark_gray(), help_area);
+}
+
+// everyone in the chat, you first in cyan with a dot
+fn draw_users(frame: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
+    let rows = app.user_rows();
+    app.selected_user = app.selected_user.min(rows.len().saturating_sub(1));
+    let items: Vec<ListItem> = rows
+        .iter()
+        .map(|user| {
+            if *user == app.nick {
+                ListItem::new(format!("● {}", user)).style(Style::new().fg(Color::Cyan))
+            } else {
+                ListItem::new(format!("  {}", user))
+            }
+        })
+        .collect();
+
+    let focused = app.focus == Focus::Users;
+    let title = format!(" Users ({}) ", app.users.len());
+    let list = List::new(items)
+        .block(rounded(title, focused))
+        .highlight_style(Style::new().reversed());
+
+    // only highlight a row while the users box has focus
+    let mut state = ListState::default();
+    if focused && !rows.is_empty() {
+        state.select(Some(app.selected_user));
+    }
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
+fn draw_chat(frame: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
+    // how many messages fit, and how far up it's possible to scroll
+    let rows = area.height.saturating_sub(2) as usize;
+    let max_scroll = app.messages.len().saturating_sub(rows);
+    app.scroll = app.scroll.min(max_scroll);
+
+    let end = app.messages.len() - app.scroll;
+    let start = end.saturating_sub(rows);
+    let items: Vec<ListItem> = app.messages[start..end]
+        .iter()
+        .map(|m| ListItem::new(chat_line(m, &app.nick)))
+        .collect();
+
+    let title = if app.scroll > 0 {
+        format!(" Chat ↑ {} newer below, End to jump back ", app.scroll)
+    } else {
+        " Chat ".to_string()
+    };
+    let block = rounded(title, app.focus == Focus::Chat);
+    frame.render_widget(List::new(items).block(block), area);
+
+    // scrollbar on the right edge once there's more than fits
+    if max_scroll > 0 {
+        let mut state = ScrollbarState::new(max_scroll).position(max_scroll - app.scroll);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None),
+            area.inner(Margin {
+                vertical: 1,
+                horizontal: 0,
+            }),
+            &mut state,
+        );
+    }
+}
+
+// your name is cyan everywhere, the rest is white in chat and magenta in private
+fn chat_line<'a>(m: &'a ChatLine, me: &str) -> Line<'a> {
+    let white = Style::new();
+    let private = Style::new().fg(Color::Magenta);
+    match m.kind {
+        Kind::Notice | Kind::Join | Kind::Leave => {
+            Line::styled(m.text.as_str(), Style::new().fg(Color::Yellow))
+        }
+        Kind::Chat => Line::from(vec![
+            Span::styled(m.from.as_str(), name_style(&m.from, me, white)),
+            Span::styled(format!(": {}", m.body), white),
+        ]),
+        Kind::Private => Line::from(vec![
+            Span::styled(m.from.as_str(), name_style(&m.from, me, private)),
+            Span::styled(" -> ", private),
+            Span::styled(m.to.as_str(), name_style(&m.to, me, private)),
+            Span::styled(format!(": {}", m.body), private),
+        ]),
+    }
+}
+
+// a box with rounded corners and a title, cyan when it has focus
+fn rounded<'a>(title: impl Into<Line<'a>>, focused: bool) -> Block<'a> {
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(title);
+    if focused {
+        block.border_style(Style::new().fg(Color::Cyan))
+    } else {
+        block
+    }
 }
 
 // your name is always cyan, anyone else's name matches the rest of the line

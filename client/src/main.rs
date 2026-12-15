@@ -66,6 +66,9 @@ fn receiver(incoming: Receiver<Incoming>, prompt: String) {
     while let Ok(item) = incoming.recv() {
         match item {
             Incoming::Message(line) => print_message(&line.text, &prompt),
+            Incoming::Users(users) => {
+                print_message(&format!("*** in the chat: {}", users.join(", ")), &prompt)
+            }
             Incoming::Disconnected => {
                 print_message("*** server disconnected", &prompt);
                 return;
