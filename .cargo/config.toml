@@ -1,8 +1,12 @@
 [alias]
 # cargo run_server -> async server on port 3490
 run_server = "run -p async_server -- 3490"
-# cargo chat juniper localhost 3490 -> tui client
+# cargo chat yourname -> tui client, add localhost for a local server
 chat = "run -p client --bin tui --"
+# cargo admin list -> manage accounts
+admin = "run -p async_server --bin chat_admin --"
+# cargo gen_cert localhost -> make tls certificates
+gen_cert = "run -p async_server --bin gen_cert --"
 
 [env]
 # certificate paths, relative to the chat folder so they work from any subfolder

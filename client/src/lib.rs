@@ -119,6 +119,10 @@ pub enum Incoming {
     Message(Line),
     // everyone in the chat and whether you're an admin, sent once right after joining
     Users { names: Vec<String>, admin: bool },
+    // the room you're in now and everyone in it, after logging in and after /join
+    Room { name: String, members: Vec<String> },
+    // every room and who is in it, sent whenever someone logs in, leaves or moves
+    Rooms(Vec<(String, Vec<String>)>),
     Disconnected,
 }
 
@@ -130,6 +134,8 @@ pub struct Line {
     pub from: String,
     pub to: String,
     pub body: String,
+    // the room it happened in, empty for private messages, notices and older servers
+    pub room: String,
 }
 
 impl Line {
@@ -141,6 +147,7 @@ impl Line {
             from: String::new(),
             to: String::new(),
             body: String::new(),
+            room: String::new(),
         }
     }
 }
@@ -153,6 +160,9 @@ pub enum Kind {
     // joins and leaves are notices too, kept apart so the user list can follow them
     Join,
     Leave,
+    // someone moving into or out of your room
+    Enter,
+    Exit,
 }
 
 // what a line typed by the user means
@@ -195,6 +205,21 @@ pub fn parse_input(line: &str) -> Input {
                 }
             }
         }
+        "/join" | "/j" => {
+            let room = parts.next().unwrap_or("").trim();
+            if room.is_empty() {
+                Input::Usage("usage: /join #room")
+            } else {
+                Input::Command {
+                    name: "join".to_string(),
+                    target: room.to_string(),
+                }
+            }
+        }
+        "/leave" | "/rooms" => Input::Command {
+            name: command.trim_start_matches('/').to_string(),
+            target: String::new(),
+        },
         "/invite" => Input::Command {
             name: "invite".to_string(),
             target: String::new(),
@@ -219,6 +244,9 @@ pub fn help_lines(admin: bool, keys: bool) -> Vec<String> {
     let mut lines = vec![
         "*** commands".to_string(),
         "***   /m username text     private message (also /msg, /message)".to_string(),
+        "***   /join #room          move to a room, made if it's new (also /j)".to_string(),
+        "***   /leave               go back to #lobby".to_string(),
+        "***   /rooms               list rooms and how many are in each".to_string(),
         "***   /help                show this list".to_string(),
         "***   /q                   leave the chat".to_string(),
     ];
@@ -238,6 +266,7 @@ pub fn help_lines(admin: bool, keys: bool) -> Vec<String> {
             "***   PgUp / PgDn          scroll the chat".to_string(),
             "***   Home / End           oldest / newest, in the chat box".to_string(),
             "***   Up / Down, Enter     message someone, in the users box".to_string(),
+            "***   Up / Down, Enter     move to a room, in the rooms box".to_string(),
             "***   Esc                  back to typing, then quit".to_string(),
         ]);
     }
@@ -423,15 +452,25 @@ async fn run_network<S>(
                 buffer.extend_from_slice(&chunk[..n]);
                 while let Some(message) = extract_packet(&mut buffer) {
                     // the user list isn't a line to show, it goes to the screen on its own
+                    if message["type"] == "room" {
+                        let room = Incoming::Room {
+                            name: message["room"].as_str().unwrap_or("").to_string(),
+                            members: nick_list(&message),
+                        };
+                        if incoming.send(room).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    if message["type"] == "rooms" {
+                        let rooms = Incoming::Rooms(room_list(&message));
+                        if incoming.send(rooms).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
                     if message["type"] == "users" {
-                        let users = message["nicks"]
-                            .as_array()
-                            .map(|list| {
-                                list.iter()
-                                    .filter_map(|n| n.as_str().map(String::from))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
+                        let users = nick_list(&message);
                         let admin = message["admin"].as_bool().unwrap_or(false);
                         let users = Incoming::Users {
                             names: users,
@@ -469,6 +508,30 @@ async fn run_network<S>(
     let _ = incoming.send(Incoming::Disconnected);
 }
 
+// the "nicks" list from a users or room packet
+fn nick_list(message: &Value) -> Vec<String> {
+    message["nicks"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|n| n.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+// each room's name and who is in it, from a rooms packet
+fn room_list(message: &Value) -> Vec<(String, Vec<String>)> {
+    message["rooms"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|r| Some((r["room"].as_str()?.to_string(), nick_list(r))))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 // pull one complete packet off the front of the buffer, or None if not all here yet
 pub fn extract_packet(buffer: &mut Vec<u8>) -> Option<Value> {
     if buffer.len() < 2 {
@@ -496,6 +559,7 @@ pub fn encode_packet(payload: &Value) -> Option<Vec<u8>> {
 pub fn format_message(message: &Value) -> Option<Line> {
     let nick = message["nick"].as_str().unwrap_or("?");
     let body = message["message"].as_str().unwrap_or("");
+    let room = message["room"].as_str().unwrap_or("").to_string();
     let line = match message["type"].as_str() {
         Some("chat") => Line {
             text: format!("{}: {}", nick, body),
@@ -503,6 +567,7 @@ pub fn format_message(message: &Value) -> Option<Line> {
             from: nick.to_string(),
             to: String::new(),
             body: body.to_string(),
+            room,
         },
         Some("private") => {
             let from = message["from"].as_str().unwrap_or("?");
@@ -513,17 +578,30 @@ pub fn format_message(message: &Value) -> Option<Line> {
                 from: from.to_string(),
                 to: to.to_string(),
                 body: body.to_string(),
+                room: String::new(),
             }
         }
         Some("join") => Line {
             from: nick.to_string(),
             kind: Kind::Join,
+            room,
             ..Line::notice(format!("*** {} has joined the chat", nick))
         },
         Some("leave") => Line {
             from: nick.to_string(),
             kind: Kind::Leave,
+            room,
             ..Line::notice(format!("*** {} has left the chat", nick))
+        },
+        Some("enter") => Line {
+            from: nick.to_string(),
+            kind: Kind::Enter,
+            ..Line::notice(format!("*** {} came into {}", nick, room))
+        },
+        Some("exit") => Line {
+            from: nick.to_string(),
+            kind: Kind::Exit,
+            ..Line::notice(format!("*** {} left {}", nick, room))
         },
         Some("error") => Line::notice(format!("*** {}", body)),
         _ => return None,

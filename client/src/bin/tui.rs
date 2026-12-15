@@ -13,7 +13,7 @@ use ratatui::{
         ScrollbarState,
     },
 };
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
@@ -21,12 +21,17 @@ use std::time::Duration;
 const USERS_WIDTH: u16 = 22;
 const MIN_WIDTH_FOR_USERS: u16 = 60;
 
+// width of the rooms column, and the narrowest window that shows both columns
+const ROOMS_WIDTH: u16 = 22;
+const MIN_WIDTH_FOR_ROOMS: u16 = 90;
+
 // which box Tab has moved to
 #[derive(PartialEq, Clone, Copy)]
 enum Focus {
     Input,
     Chat,
     Users,
+    Rooms,
 }
 
 struct App {
@@ -36,8 +41,15 @@ struct App {
     selected_user: usize,
     input: String,
     messages: Vec<ChatLine>,
-    // everyone in the chat, sorted, kept up to date from joins and leaves
-    users: BTreeSet<String>,
+    // the room you're in, empty on a server without rooms
+    room: String,
+    // everyone logged in and the room they're in, sorted by name
+    // the room is empty on a server without rooms
+    users: BTreeMap<String, String>,
+    // every room and how many are in it, from the server
+    rooms: Vec<(String, usize)>,
+    // highlighted row in the rooms column
+    selected_room: usize,
     // how many lines up from the newest message, 0 means following the latest
     scroll: usize,
     // whether the server says you're an admin, so /help shows the admin commands
@@ -54,20 +66,30 @@ impl App {
     // users in the order they're drawn: you first, then everyone else
     fn user_rows(&self) -> Vec<String> {
         let mut rows = Vec::new();
-        if self.users.contains(&self.nick) {
+        if self.users.contains_key(&self.nick) {
             rows.push(self.nick.clone());
         }
-        rows.extend(self.users.iter().filter(|u| **u != self.nick).cloned());
+        rows.extend(self.users.keys().filter(|u| **u != self.nick).cloned());
         rows
     }
 
-    // move focus forward or back, skipping the users column when it's hidden
-    fn cycle_focus(&mut self, forward: bool, users_shown: bool) {
-        let order: &[Focus] = if users_shown {
-            &[Focus::Input, Focus::Chat, Focus::Users]
-        } else {
-            &[Focus::Input, Focus::Chat]
-        };
+    // which side columns fit in this width, users first, rooms only on a server with rooms
+    fn columns(&self, width: u16) -> (bool, bool) {
+        let users_shown = width >= MIN_WIDTH_FOR_USERS;
+        let rooms_shown = width >= MIN_WIDTH_FOR_ROOMS && !self.room.is_empty();
+        (users_shown, rooms_shown)
+    }
+
+    // move focus forward or back, skipping columns that are hidden
+    fn cycle_focus(&mut self, forward: bool, width: u16) {
+        let (users_shown, rooms_shown) = self.columns(width);
+        let mut order = vec![Focus::Input, Focus::Chat];
+        if users_shown {
+            order.push(Focus::Users);
+        }
+        if rooms_shown {
+            order.push(Focus::Rooms);
+        }
         let at = order.iter().position(|f| *f == self.focus).unwrap_or(0);
         let next = if forward {
             (at + 1) % order.len()
@@ -79,9 +101,11 @@ impl App {
 
     // add a line, staying in place if you've scrolled up to read older messages
     fn add(&mut self, line: ChatLine) {
+        // the rooms list keeps the users column up to date on a server with rooms,
+        // joins and leaves do it on an older one
         match line.kind {
             Kind::Join => {
-                self.users.insert(line.from.clone());
+                self.users.insert(line.from.clone(), line.room.clone());
             }
             Kind::Leave => {
                 self.users.remove(&line.from);
@@ -130,7 +154,10 @@ fn main() -> std::io::Result<()> {
         selected_user: 0,
         input: String::new(),
         messages: Vec::new(),
-        users: BTreeSet::new(),
+        room: String::new(),
+        users: BTreeMap::new(),
+        rooms: Vec::new(),
+        selected_room: 0,
         scroll: 0,
         admin: false,
         connected: true,
@@ -163,13 +190,30 @@ fn run(
             match item {
                 Incoming::Message(line) => app.add(line),
                 Incoming::Users { names, admin } => {
-                    app.users = names.into_iter().collect();
+                    app.users = names.into_iter().map(|n| (n, String::new())).collect();
                     app.admin = admin;
                     app.notice("type /help to see the commands");
+                }
+                // a newer server says which room you're in
+                Incoming::Room { name, .. } => {
+                    app.notice(&format!("you're in {}", name));
+                    app.room = name;
+                }
+                // every room and who's in it, which rebuilds both side columns
+                Incoming::Rooms(rooms) => {
+                    app.users.clear();
+                    app.rooms.clear();
+                    for (room, members) in rooms {
+                        app.rooms.push((room.clone(), members.len()));
+                        for nick in members {
+                            app.users.insert(nick, room.clone());
+                        }
+                    }
                 }
                 Incoming::Disconnected => {
                     app.notice("server disconnected");
                     app.users.clear();
+                    app.rooms.clear();
                     app.connected = false;
                 }
             }
@@ -192,7 +236,6 @@ fn run(
         // one page is the chat box height, less a line so you keep some context
         let size = terminal.size()?;
         let page = (size.height as usize).saturating_sub(8).max(1);
-        let users_shown = size.width >= MIN_WIDTH_FOR_USERS;
 
         // keys that work the same in every box
         match key.code {
@@ -200,11 +243,11 @@ fn run(
                 return Ok("Ctrl+C pressed");
             }
             KeyCode::Tab => {
-                app.cycle_focus(true, users_shown);
+                app.cycle_focus(true, size.width);
                 continue;
             }
             KeyCode::BackTab => {
-                app.cycle_focus(false, users_shown);
+                app.cycle_focus(false, size.width);
                 continue;
             }
             KeyCode::PageUp => {
@@ -257,6 +300,31 @@ fn run(
                     _ => {}
                 }
             }
+            Focus::Rooms => match key.code {
+                KeyCode::Up => app.selected_room = app.selected_room.saturating_sub(1),
+                KeyCode::Down => {
+                    app.selected_room =
+                        (app.selected_room + 1).min(app.rooms.len().saturating_sub(1))
+                }
+                // move to the highlighted room, the server answers with the new room
+                KeyCode::Enter => {
+                    if let Some((name, _)) = app.rooms.get(app.selected_room) {
+                        let join = Input::Command {
+                            name: "join".to_string(),
+                            target: name.clone(),
+                        };
+                        if !app.connected {
+                            app.notice("not connected");
+                        } else if *name != app.room
+                            && let Some(packet) = join.packet()
+                        {
+                            sender.send(packet);
+                        }
+                        app.focus = Focus::Input;
+                    }
+                }
+                _ => {}
+            },
             Focus::Input => match key.code {
                 KeyCode::Backspace => {
                     app.input.pop();
@@ -306,19 +374,23 @@ fn draw(frame: &mut Frame, app: &mut App) {
         Constraint::Length(3),
         Constraint::Length(1),
     ])
-        .areas(frame.area());
+    .areas(frame.area());
 
-    // users on the left when there's room, chat takes the rest
-    let chat_area = if main_area.width >= MIN_WIDTH_FOR_USERS {
-        let [users_area, chat_area] =
-            Layout::horizontal([Constraint::Length(USERS_WIDTH), Constraint::Min(20)])
-                .areas(main_area);
+    // users on the left and rooms on the right when there's room, chat takes the rest
+    let (users_shown, rooms_shown) = app.columns(main_area.width);
+    let [users_area, chat_area, rooms_area] = Layout::horizontal([
+        Constraint::Length(if users_shown { USERS_WIDTH } else { 0 }),
+        Constraint::Min(20),
+        Constraint::Length(if rooms_shown { ROOMS_WIDTH } else { 0 }),
+    ])
+    .areas(main_area);
+    if users_shown {
         draw_users(frame, app, users_area);
-        chat_area
-    } else {
-        main_area
-    };
+    }
     draw_chat(frame, app, chat_area);
+    if rooms_shown {
+        draw_rooms(frame, app, rooms_area);
+    }
 
     // username with a character count, yellow near the limit and red over it
     let used = parse_input(&app.input).message_chars();
@@ -331,6 +403,11 @@ fn draw(frame: &mut Frame, app: &mut App) {
     };
     let input_title = Line::from(vec![
         Span::raw(format!(" {} ", app.nick)),
+        Span::raw(if app.room.is_empty() {
+            String::new()
+        } else {
+            format!("in {} ", app.room)
+        }),
         Span::styled(format!("({}/{})", used, MAX_MESSAGE_CHARS), count_style),
         Span::raw(" "),
     ]);
@@ -350,27 +427,36 @@ fn draw(frame: &mut Frame, app: &mut App) {
     // help for whichever box has focus
     let help = match app.focus {
         Focus::Input => {
-            " Enter: send  /m username text: private  /help  Tab: switch box  Esc: quit"
+            " Enter: send  /m username text: private  /join #room  /help  Tab: switch box  Esc: quit"
         }
         Focus::Chat => {
             " ↑/↓ PgUp/PgDn: scroll  Home/End: oldest/newest  Tab: switch box  Esc: back"
         }
         Focus::Users => " ↑/↓: pick  Enter: private message  Tab: switch box  Esc: back",
+        Focus::Rooms => " ↑/↓: pick  Enter: move to room  Tab: switch box  Esc: back",
     };
     frame.render_widget(Line::from(help).dark_gray(), help_area);
 }
 
-// everyone in the chat, you first in cyan with a dot
+// everyone logged in with their room indented below, you first in cyan with a dot
 fn draw_users(frame: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
     let rows = app.user_rows();
     app.selected_user = app.selected_user.min(rows.len().saturating_sub(1));
     let items: Vec<ListItem> = rows
         .iter()
         .map(|user| {
-            if *user == app.nick {
-                ListItem::new(format!("● {}", user)).style(Style::new().fg(Color::Cyan))
+            let name = if *user == app.nick {
+                Line::styled(format!("● {}", user), Style::new().fg(Color::Cyan))
             } else {
-                ListItem::new(format!("  {}", user))
+                Line::raw(format!("  {}", user))
+            };
+            // one item per user so the highlight covers the name and room together
+            let room = app.users.get(user).map(String::as_str).unwrap_or("");
+            if room.is_empty() {
+                ListItem::new(name)
+            } else {
+                let room_line = Line::styled(format!("    {}", room), Style::new().dark_gray());
+                ListItem::new(vec![name, room_line])
             }
         })
         .collect();
@@ -385,6 +471,35 @@ fn draw_users(frame: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
     let mut state = ListState::default();
     if focused && !rows.is_empty() {
         state.select(Some(app.selected_user));
+    }
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
+// every room with how many are in it, yours in cyan with a dot
+fn draw_rooms(frame: &mut Frame, app: &mut App, area: ratatui::layout::Rect) {
+    app.selected_room = app.selected_room.min(app.rooms.len().saturating_sub(1));
+    let items: Vec<ListItem> = app
+        .rooms
+        .iter()
+        .map(|(name, count)| {
+            if *name == app.room {
+                ListItem::new(format!("● {} ({})", name, count)).style(Style::new().fg(Color::Cyan))
+            } else {
+                ListItem::new(format!("  {} ({})", name, count))
+            }
+        })
+        .collect();
+
+    let focused = app.focus == Focus::Rooms;
+    let title = format!(" Rooms ({}) ", app.rooms.len());
+    let list = List::new(items)
+        .block(rounded(title, focused))
+        .highlight_style(Style::new().reversed());
+
+    // only highlight a row while the rooms box has focus
+    let mut state = ListState::default();
+    if focused && !app.rooms.is_empty() {
+        state.select(Some(app.selected_room));
     }
     frame.render_stateful_widget(list, area, &mut state);
 }
@@ -431,7 +546,7 @@ fn chat_line<'a>(m: &'a ChatLine, me: &str) -> Line<'a> {
     let white = Style::new();
     let private = Style::new().fg(Color::Magenta);
     match m.kind {
-        Kind::Notice | Kind::Join | Kind::Leave => {
+        Kind::Notice | Kind::Join | Kind::Leave | Kind::Enter | Kind::Exit => {
             Line::styled(m.text.as_str(), Style::new().fg(Color::Yellow))
         }
         Kind::Chat => Line::from(vec![

@@ -96,6 +96,11 @@ fn receiver(incoming: Receiver<Incoming>, prompt: String, admin: Arc<AtomicBool>
                 print_message(&format!("*** in the chat: {}", names.join(", ")), &prompt);
                 print_message("*** type /help to see the commands", &prompt);
             }
+            Incoming::Room { name, members } => {
+                print_message(&format!("*** in {}: {}", name, members.join(", ")), &prompt);
+            }
+            // the tui shows these in a column, here /rooms lists them on request
+            Incoming::Rooms(_) => {}
             Incoming::Disconnected => {
                 print_message("*** server disconnected", &prompt);
                 return;

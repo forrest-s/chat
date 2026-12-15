@@ -1,7 +1,7 @@
 use async_server::accounts::{Accounts, INVITE_DAYS, LoginError};
 use serde_json::{Value, json};
 use socket2::{SockRef, TcpKeepalive};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -48,21 +48,29 @@ const REFILL_PER_SEC: f64 = 1.0;
 const MAX_MESSAGE_CHARS: usize = 1000;
 const MAX_NICK_CHARS: usize = 32;
 
+// everyone starts in this room, and old clients never leave it
+const DEFAULT_ROOM: &str = "#lobby";
+// longest room name, in characters after the #
+const MAX_ROOM_CHARS: usize = 24;
+
 // every encoded packet goes out through one channel, private ones say who can see them
 #[derive(Clone)]
 struct Delivery {
     packet: Arc<Vec<u8>>,
     // None for everyone, or the sender and recipient of a private message
     only: Option<(String, String)>,
+    // None for everyone, or only the people in this room
+    room: Option<String>,
 }
 
 // how many password checks can run at once, argon2 uses about 19 MB for each one
 const MAX_HASHING: usize = 2;
 
-// one logged in client: its connection number, and a way to tell it to leave
+// one logged in client: its connection number, a way to tell it to leave, and its room
 struct Session {
     id: u64,
     kick: UnboundedSender<String>,
+    room: String,
 }
 
 // who is in the chat right now, by username
@@ -311,16 +319,22 @@ where
     // claim the username: with accounts a new login replaces the old one,
     // without accounts there's no way to prove who you are, so it's first come first served
     let (kick_sender, mut kick_receiver) = unbounded_channel::<String>();
-    let replaced = {
+    let claimed = {
         let mut sessions = shared.sessions.lock().unwrap();
         if shared.accounts.is_none() && sessions.contains_key(&nick) {
             None
         } else {
+            // a new login takes over the old session's room
+            let room = sessions
+                .get(&nick)
+                .map(|s| s.room.clone())
+                .unwrap_or_else(|| DEFAULT_ROOM.to_string());
             let old = sessions.insert(
                 nick.clone(),
                 Session {
                     id,
                     kick: kick_sender,
+                    room: room.clone(),
                 },
             );
             if let Some(old) = &old {
@@ -328,10 +342,10 @@ where
                     .kick
                     .send("you logged in from somewhere else".to_string());
             }
-            Some(old.is_some())
+            Some((old.is_some(), room))
         }
     };
-    let Some(replaced) = replaced else {
+    let Some((replaced, mut room)) = claimed else {
         println!("client {}: nick {:?} already in use", id, nick);
         let lines = [
             format!("username {} is already in use", nick),
@@ -350,7 +364,9 @@ where
     users.sort();
     let admin = shared.accounts.as_ref().is_some_and(|a| a.is_admin(&nick));
     let welcome = json!({"type": "users", "nicks": users, "admin": admin});
-    if !send_packet(&mut writer, &welcome).await {
+    let room_packet = room_packet(&shared.sessions, &room);
+    let rooms = rooms_packet(&shared.sessions.lock().unwrap());
+    if !send_packets(&mut writer, &[welcome, room_packet, rooms]).await {
         end_session(&shared, &nick, id);
         return;
     }
@@ -362,20 +378,22 @@ where
         );
     } else {
         println!("*** {} ({}) has joined the chat", nick, ip);
-        broadcast_message(&shared.sender, &json!({"type": "join", "nick": nick}));
+        let join = json!({"type": "join", "nick": nick, "room": room});
+        broadcast_message(&shared.sender, &join, None);
+        broadcast_rooms(&shared);
     }
 
     let mut limiter = RateLimit::new();
     let mut chunk = [0u8; 4096];
 
     // chat packets that arrived in the same read as the hello
-    let mut notices = handle_packets(&mut buffer, &nick, &shared, &mut limiter);
+    let mut replies = handle_packets(&mut buffer, id, &nick, &mut room, &shared, &mut limiter);
 
     loop {
-        // tell only this client about anything it did wrong
-        if !notices.is_empty() {
-            let lines = std::mem::take(&mut notices);
-            if !send_errors(&mut writer, &lines).await {
+        // answers meant only for this client, like errors and room lists
+        if !replies.is_empty() {
+            let packets = std::mem::take(&mut replies);
+            if !send_packets(&mut writer, &packets).await {
                 break;
             }
         }
@@ -395,7 +413,7 @@ where
                     Ok(n) => n,
                 };
                 buffer.extend_from_slice(&chunk[..n]);
-                notices = handle_packets(&mut buffer, &nick, &shared, &mut limiter);
+                replies = handle_packets(&mut buffer, id, &nick, &mut room, &shared, &mut limiter);
             }
             // an admin kicked or banned this user, or they logged in somewhere else
             Some(reason) = kick_receiver.recv() => {
@@ -408,6 +426,12 @@ where
                     if let Some((from, to)) = &delivery.only
                         && *from != nick
                         && *to != nick
+                    {
+                        continue;
+                    }
+                    // room packets only go to the people in that room
+                    if let Some(to_room) = &delivery.room
+                        && *to_room != room
                     {
                         continue;
                     }
@@ -438,7 +462,9 @@ where
     drop(receiver);
     if end_session(&shared, &nick, id) {
         println!("*** {} ({}) has left the chat", nick, ip);
-        broadcast_message(&shared.sender, &json!({"type": "leave", "nick": nick}));
+        let leave = json!({"type": "leave", "nick": nick, "room": room});
+        broadcast_message(&shared.sender, &leave, None);
+        broadcast_rooms(&shared);
     }
 }
 
@@ -501,8 +527,8 @@ async fn authenticate(
             Err(LoginError::Io(e)) => Auth::Failed(format!("server error: {}", e)),
         },
     })
-        .await
-        .unwrap_or_else(|_| Auth::Failed("server error".to_string()));
+    .await
+    .unwrap_or_else(|_| Auth::Failed("server error".to_string()));
 
     match result {
         Auth::LoggedIn => Ok(()),
@@ -580,14 +606,16 @@ impl RateLimit {
     }
 }
 
-// handle every complete packet in the buffer, returns notices for the sender
+// handle every complete packet in the buffer, returns packets for the sender only
 fn handle_packets(
     buffer: &mut Vec<u8>,
+    id: u64,
     nick: &str,
+    room: &mut String,
     shared: &Shared,
     limiter: &mut RateLimit,
-) -> Vec<String> {
-    let mut notices = Vec::new();
+) -> Vec<Value> {
+    let mut replies = Vec::new();
     while let Some(message) = extract_packet(buffer) {
         let kind = message["type"].as_str().unwrap_or("");
         if kind != "chat" && kind != "private" && kind != "command" {
@@ -595,38 +623,39 @@ fn handle_packets(
         }
         let text = message["message"].as_str().unwrap_or("");
         if text.chars().count() > MAX_MESSAGE_CHARS {
-            notices.push(format!(
+            replies.push(error_packet(&format!(
                 "message too long, the limit is {} characters",
                 MAX_MESSAGE_CHARS
-            ));
+            )));
             continue;
         }
         if !limiter.allow() {
             if !limiter.warned {
                 limiter.warned = true;
-                notices.push("slow down, messages are being dropped".to_string());
+                replies.push(error_packet("slow down, messages are being dropped"));
             }
             continue;
         }
 
         if kind == "command" {
-            notices.extend(run_command(&message, nick, shared));
+            replies.extend(run_command(&message, id, nick, room, shared));
             continue;
         }
 
         if kind == "chat" {
-            println!("{}: {}", nick, text);
-            broadcast_message(
-                &shared.sender,
-                &json!({"type": "chat", "nick": nick, "message": text}),
-            );
+            println!("{} {}: {}", room, nick, text);
+            let chat = json!({"type": "chat", "nick": nick, "message": text, "room": room});
+            broadcast_message(&shared.sender, &chat, Some(room));
             continue;
         }
 
         // private message: the recipient has to be in the chat right now
         let to = message["to"].as_str().unwrap_or("").trim();
         if !shared.sessions.lock().unwrap().contains_key(to) {
-            notices.push(format!("no user named {} is in the chat", to));
+            replies.push(error_packet(&format!(
+                "no user named {} is in the chat",
+                to
+            )));
             continue;
         }
         println!("{} -> {}: {}", nick, to, text);
@@ -635,16 +664,137 @@ fn handle_packets(
             let _ = shared.sender.send(Delivery {
                 packet: Arc::new(packet),
                 only: Some((nick.to_string(), to.to_string())),
+                room: None,
             });
         }
     }
-    notices
+    replies
+}
+
+// slash commands, answered with packets for the sender only
+fn run_command(
+    message: &Value,
+    id: u64,
+    nick: &str,
+    room: &mut String,
+    shared: &Shared,
+) -> Vec<Value> {
+    let command = message["command"].as_str().unwrap_or("");
+    let target = message["target"].as_str().unwrap_or("").trim();
+
+    // room commands work for everyone, checked before anything admin only
+    match command {
+        "join" if target.is_empty() => vec![error_packet("usage: /join #room")],
+        "join" => change_room(id, nick, room, target, shared),
+        "leave" if room == DEFAULT_ROOM => {
+            vec![error_packet(&format!("you're already in {}", DEFAULT_ROOM))]
+        }
+        "leave" => change_room(id, nick, room, DEFAULT_ROOM, shared),
+        "rooms" => vec![error_packet(&list_rooms(&shared.sessions.lock().unwrap()))],
+        _ => admin_command(command, target, nick, shared)
+            .iter()
+            .map(|line| error_packet(line))
+            .collect(),
+    }
+}
+
+// move this client to another room, telling both rooms about it
+fn change_room(
+    id: u64,
+    nick: &str,
+    room: &mut String,
+    target: &str,
+    shared: &Shared,
+) -> Vec<Value> {
+    // the # is optional when typing, and room names ignore case
+    let name = target.trim_start_matches('#').to_lowercase();
+    let name_chars = name.chars().count();
+    if name_chars == 0 || name_chars > MAX_ROOM_CHARS || name.contains(char::is_whitespace) {
+        let line = format!(
+            "room names are 1 to {} characters with no spaces",
+            MAX_ROOM_CHARS
+        );
+        return vec![error_packet(&line)];
+    }
+    let new_room = format!("#{}", name);
+    if new_room == *room {
+        return vec![error_packet(&format!("you're already in {}", new_room))];
+    }
+
+    // only move the session if it's still this connection, not a newer login
+    {
+        let mut sessions = shared.sessions.lock().unwrap();
+        match sessions.get_mut(nick) {
+            Some(session) if session.id == id => session.room = new_room.clone(),
+            _ => return Vec::new(),
+        }
+    }
+    let old_room = std::mem::replace(room, new_room.clone());
+    println!("*** {} moved from {} to {}", nick, old_room, new_room);
+
+    let exit = json!({"type": "exit", "nick": nick, "room": old_room});
+    broadcast_message(&shared.sender, &exit, Some(&old_room));
+    let enter = json!({"type": "enter", "nick": nick, "room": new_room});
+    broadcast_message(&shared.sender, &enter, Some(&new_room));
+    broadcast_rooms(shared);
+    vec![room_packet(&shared.sessions, &new_room)]
+}
+
+// the room's name and everyone in it, sorted
+fn room_packet(sessions: &Sessions, room: &str) -> Value {
+    let mut members: Vec<String> = sessions
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, session)| session.room == room)
+        .map(|(nick, _)| nick.clone())
+        .collect();
+    members.sort();
+    json!({"type": "room", "room": room, "nicks": members})
+}
+
+// who is in each room, rooms and names sorted, the lobby always listed
+fn room_members(sessions: &HashMap<String, Session>) -> BTreeMap<String, Vec<String>> {
+    let mut rooms: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    rooms.insert(DEFAULT_ROOM.to_string(), Vec::new());
+    for (nick, session) in sessions {
+        rooms
+            .entry(session.room.clone())
+            .or_default()
+            .push(nick.clone());
+    }
+    for members in rooms.values_mut() {
+        members.sort();
+    }
+    rooms
+}
+
+// every room and who is in it, for the tui's users and rooms columns
+fn rooms_packet(sessions: &HashMap<String, Session>) -> Value {
+    let rooms: Vec<Value> = room_members(sessions)
+        .into_iter()
+        .map(|(room, nicks)| json!({"room": room, "nicks": nicks}))
+        .collect();
+    json!({"type": "rooms", "rooms": rooms})
+}
+
+// send everyone the room list, built and sent under the lock so lists can't arrive out of order
+fn broadcast_rooms(shared: &Shared) {
+    let sessions = shared.sessions.lock().unwrap();
+    broadcast_message(&shared.sender, &rooms_packet(&sessions), None);
+}
+
+// every room and how many people are in it, as one line
+fn list_rooms(sessions: &HashMap<String, Session>) -> String {
+    let rooms: Vec<String> = room_members(sessions)
+        .iter()
+        .map(|(room, nicks)| format!("{} ({})", room, nicks.len()))
+        .collect();
+    format!("rooms: {}", rooms.join(", "))
 }
 
 // admin commands: /invite, /kick, /ban and /unban, answered with lines for the sender
-fn run_command(message: &Value, nick: &str, shared: &Shared) -> Vec<String> {
-    let command = message["command"].as_str().unwrap_or("");
-    let target = message["target"].as_str().unwrap_or("").trim();
+fn admin_command(command: &str, target: &str, nick: &str, shared: &Shared) -> Vec<String> {
     let Some(accounts) = &shared.accounts else {
         return vec!["admin commands need accounts, and this server doesn't use them".to_string()];
     };
@@ -708,12 +858,23 @@ fn kick_session(shared: &Shared, nick: &str, reason: &str) -> bool {
 
 // send error lines to one client, false if the write failed or took too long
 async fn send_errors<W: AsyncWrite + Unpin>(writer: &mut W, lines: &[String]) -> bool {
-    for text in lines {
-        if !send_packet(writer, &json!({"type": "error", "message": text})).await {
+    let packets: Vec<Value> = lines.iter().map(|text| error_packet(text)).collect();
+    send_packets(writer, &packets).await
+}
+
+// send several packets to one client, false if a write failed or took too long
+async fn send_packets<W: AsyncWrite + Unpin>(writer: &mut W, packets: &[Value]) -> bool {
+    for packet in packets {
+        if !send_packet(writer, packet).await {
             return false;
         }
     }
     true
+}
+
+// an error or notice for one client
+fn error_packet(text: &str) -> Value {
+    json!({"type": "error", "message": text})
 }
 
 // send one packet to one client, false if the write failed or took too long
@@ -743,13 +904,14 @@ async fn read_packet<R: AsyncRead + Unpin>(reader: &mut R, buffer: &mut Vec<u8>)
     }
 }
 
-// encode once and hand it to every subscribed client
-fn broadcast_message(sender: &Sender<Delivery>, payload: &Value) {
+// encode once and hand it to every subscribed client, or everyone in one room
+fn broadcast_message(sender: &Sender<Delivery>, payload: &Value, room: Option<&str>) {
     if let Some(packet) = encode_packet(payload) {
         // an error only means nobody is subscribed right now
         let _ = sender.send(Delivery {
             packet: Arc::new(packet),
             only: None,
+            room: room.map(String::from),
         });
     }
 }
