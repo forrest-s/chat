@@ -1,6 +1,6 @@
 // manage chat accounts from the command line
 // reads the accounts file from CHAT_ACCOUNTS, the same one the server uses
-use async_server::accounts::{Accounts, INVITE_DAYS, check_password};
+use async_server::accounts::{Accounts, INVITE_DAYS, check_password, invite_link};
 use std::env;
 use std::process::exit;
 use std::time::{Duration, UNIX_EPOCH};
@@ -15,7 +15,8 @@ const USAGE: &str = "usage: chat_admin <command>
   unban <username>           let a banned account log in again
   remove <username>          delete an account
 
-the accounts file comes from the CHAT_ACCOUNTS environment variable";
+the accounts file comes from the CHAT_ACCOUNTS environment variable,
+and invite also prints a browser link when CHAT_WEB_URL is set";
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -40,10 +41,17 @@ fn main() {
             })
         }
         ("invite", _) => accounts.create_invite("chat_admin").map(|code| {
-            format!(
+            let mut text = format!(
                 "invite code: {}  (works once, for {} days)",
                 code, INVITE_DAYS
-            )
+            );
+            // a link for the browser too, when CHAT_WEB_URL says where the site is
+            if let Ok(web_url) = env::var("CHAT_WEB_URL")
+                && !web_url.is_empty()
+            {
+                text.push_str(&format!("\ninvite link: {}", invite_link(&web_url, &code)));
+            }
+            text
         }),
         ("list", _) => list(&accounts),
         ("reset", Some(name)) => {

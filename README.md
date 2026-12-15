@@ -23,7 +23,9 @@ A multi-user chat server and terminal clients written in Rust. Messages are encr
 - Public chat and private messages (`/m username text`), private messages work across rooms
 - TLS encryption with a private certificate authority
 - Accounts with argon2 password hashes, sign up by invite code only
-- Admin commands: `/invite`, `/kick`, `/ban`, `/unban`
+- Admin commands: `/invite`, `/kick`, `/ban`, `/unban`, with invite links for the browser
+- Up to 10 guests without accounts, `guest_1` to `guest_10`
+- WebSockets for a browser client, behind Caddy for HTTPS
 - Terminal UI with everyone and their room on the left, the rooms on the right, scrolling, Tab between boxes and a character counter
 - Limits on connections, message rate, message length and failed logins
 - TCP keepalive, so dead connections are noticed and idle ones stay open
@@ -35,11 +37,13 @@ chat/
 ├── server/                 package async_server
 │   └── src/
 │       ├── main.rs         the chat server (tokio)
+│       ├── transport.rs    TCP/TLS streams and WebSockets (axum)
 │       ├── lib.rs          shares accounts.rs with chat_admin
-│       ├── accounts.rs     accounts and invite codes
+│       ├── accounts.rs     accounts, invite codes and guest names
 │       └── bin/
 │           ├── chat_admin.rs   manage accounts from the command line
 │           └── gen_cert.rs     make the TLS certificates
+├── deploy/Caddyfile        HTTPS and the browser client in front of the server
 └── client/                 package client
     └── src/
         ├── lib.rs          connection, packets and commands shared by both clients
@@ -98,6 +102,19 @@ tui yourname --invite abcd-efgh-jkmn
 
 You choose a password the first time. After that, just run `tui yourname`. The client needs the server's `ca.pem` in the folder you run it from.
 
+When the server has `CHAT_WEB_URL` set, `/invite` and `chat_admin invite` also print a link for the browser, like `https://chat.modestmightweb.com/#invite=abcd-efgh-jkmn`.
+
+## Guests
+
+Up to 10 people can join without an account, as `guest_1` to `guest_10`. The password is the same as the username, so from a terminal:
+
+```
+tui guest_3
+password: guest_3
+```
+
+A guest name that's already in use is refused instead of taking over, so try the next one. Accounts can't be made with names starting with `guest_`. Guests need a server with accounts turned on.
+
 ## Commands
 
 | Command | Who | What it does |
@@ -122,6 +139,8 @@ You choose a password the first time. After that, just run `tui yourname`. The c
 | `CHAT_ACCOUNTS` | server, chat_admin | path to the accounts file, turns accounts on |
 | `CHAT_CERT`, `CHAT_KEY` | server | TLS certificate and key, turns TLS on |
 | `CHAT_PASSWORD` | server | one shared password, only used without accounts |
+| `CHAT_WEB_ADDR` | server | where to listen for WebSockets from the browser client, like `127.0.0.1:3491` |
+| `CHAT_WEB_URL` | server, chat_admin | the browser client's address, so invites come with a link |
 | `CHAT_CA` | clients | the CA certificate to trust, otherwise `ca.pem` in the current folder |
 | `CHAT_USERNAME` | clients | default username |
 
@@ -129,15 +148,16 @@ Without `CHAT_ACCOUNTS` or `CHAT_PASSWORD` anyone can join, and without the cert
 
 ## Protocol
 
-Every packet is a 2-byte big-endian length followed by UTF-8 JSON.
+Every packet is a 2-byte big-endian length followed by UTF-8 JSON. Over a WebSocket (`/ws`, for the browser client) it's the same JSON, one packet per text message, with no length.
 
 | From | Packet |
 |---|---|
 | client | `{"type": "hello", "nick": ..., "password": ..., "invite": ...}` (invite only when signing up) |
+| client | `{"type": "hello", "guest": true}` (any free guest name, the `users` packet says which) |
 | client | `{"type": "chat", "message": ...}` |
 | client | `{"type": "private", "to": ..., "message": ...}` |
 | client | `{"type": "command", "command": ..., "target": ...}` |
-| server | `{"type": "users", "nicks": [...], "admin": ...}` (once, after logging in, everyone on the server) |
+| server | `{"type": "users", "nicks": [...], "admin": ..., "nick": ...}` (once, after logging in: everyone on the server, and your own username) |
 | server | `{"type": "room", "room": ..., "nicks": [...]}` (your room and who's in it, after logging in and after moving) |
 | server | `{"type": "rooms", "rooms": [{"room": ..., "nicks": [...]}, ...]}` (to everyone, whenever someone logs in, leaves or moves) |
 | server | `{"type": "join", "nick": ..., "room": ...}`, `{"type": "leave", "nick": ..., "room": ...}` (to everyone) |

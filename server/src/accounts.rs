@@ -17,6 +17,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const INVITE_DAYS: u64 = 7;
 pub const MIN_PASSWORD_CHARS: usize = 8;
 
+// guest_1 to guest_10: no account, the password is the username, first come first served
+pub const GUEST_SLOTS: u32 = 10;
+pub const GUEST_PREFIX: &str = "guest_";
+
 // letters and digits that can't be mistaken for each other (no 0/o, 1/l/i)
 const CODE_LETTERS: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
 
@@ -135,6 +139,7 @@ impl Accounts {
     // make a new account with an invite code, the code only works once
     // returns who made the invite
     pub fn register(&self, name: &str, password: &str, code: &str) -> Result<String, String> {
+        check_name(name)?;
         check_password(password)?;
         // hash before taking the lock, it's the slow part
         let hash = hash_password(password)?;
@@ -179,6 +184,7 @@ impl Accounts {
 
     // add an account directly, used by chat_admin to make the first admin
     pub fn add(&self, name: &str, password: &str, admin: bool) -> Result<(), String> {
+        check_name(name)?;
         check_password(password)?;
         let hash = hash_password(password)?;
         self.update(|store| {
@@ -328,4 +334,32 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(not(unix))]
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
     fs::write(path, bytes)
+}
+
+// the username for one guest slot, guest_1 and up
+pub fn guest_name(slot: u32) -> String {
+    format!("{}{}", GUEST_PREFIX, slot)
+}
+
+// exactly guest_1 to guest_10, not guest_01 or guest_11
+pub fn is_guest_name(name: &str) -> bool {
+    name.strip_prefix(GUEST_PREFIX)
+        .and_then(|number| number.parse::<u32>().ok())
+        .is_some_and(|slot| (1..=GUEST_SLOTS).contains(&slot) && guest_name(slot) == name)
+}
+
+// account names can't look like guests, in any case
+fn check_name(name: &str) -> Result<(), String> {
+    if name.to_lowercase().starts_with(GUEST_PREFIX) {
+        return Err(format!(
+            "usernames starting with {} are kept for guests",
+            GUEST_PREFIX
+        ));
+    }
+    Ok(())
+}
+
+// the browser link for an invite, the code goes after # so browsers never send it to the server
+pub fn invite_link(web_url: &str, code: &str) -> String {
+    format!("{}/#invite={}", web_url.trim_end_matches('/'), code)
 }

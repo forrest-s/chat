@@ -14,3 +14,5 @@ CHAT_CA = { value = "certs/remote-ca.pem", relative = true }
 CHAT_CERT = { value = "certs/server.pem", relative = true }
 CHAT_KEY = { value = "certs/server.key", relative = true }
 CHAT_ACCOUNTS = { value = "data/accounts.json", relative = true }
+# websockets for the browser client, ws://127.0.0.1:3491/ws when testing locally
+CHAT_WEB_ADDR = "127.0.0.1:3491"

@@ -1,12 +1,22 @@
-use async_server::accounts::{Accounts, INVITE_DAYS, LoginError};
+mod transport;
+
+use async_server::accounts::{
+    Accounts, GUEST_SLOTS, INVITE_DAYS, LoginError, guest_name, invite_link, is_guest_name,
+};
+use axum::Router;
+use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
 use serde_json::{Value, json};
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast::{self, Sender, error::RecvError};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -16,6 +26,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use transport::{PING_INTERVAL, StreamTransport, Transport, WsTransport, encode_packet};
 
 // how long a new connection gets to finish tls and send a hello
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -96,6 +107,12 @@ struct Shared {
     hashing: Arc<Semaphore>,
     sessions: Sessions,
     ips: IpTable,
+    // MAX_CONNECTIONS spots, shared by tcp and websocket connections
+    connections: Arc<Semaphore>,
+    // each connection's number, for the logs and to tell old logins from new ones
+    next_id: Arc<AtomicU64>,
+    // where the browser client lives, so /invite can make a link
+    web_url: Option<Arc<str>>,
 }
 
 // counts one connection for an ip, and gives the slot back automatically when dropped
@@ -166,12 +183,6 @@ async fn main() {
         }
     };
 
-    // make listener socket, bind to port and start listening
-    let listener = TcpListener::bind(("0.0.0.0", port))
-        .await
-        .expect("bind failed");
-    println!("waiting for connection");
-
     let (sender, _) = broadcast::channel::<Delivery>(CHANNEL_SIZE);
     let shared = Shared {
         sender,
@@ -180,20 +191,48 @@ async fn main() {
         hashing: Arc::new(Semaphore::new(MAX_HASHING)),
         sessions: Arc::new(Mutex::new(HashMap::new())),
         ips: Arc::new(Mutex::new(HashMap::new())),
+        connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+        next_id: Arc::new(AtomicU64::new(0)),
+        web_url: env::var("CHAT_WEB_URL")
+            .ok()
+            .filter(|url| !url.is_empty())
+            .map(Arc::from),
     };
-    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let mut next_id: u64 = 0;
+
+    // websockets for the browser client, meant for localhost with caddy in front
+    if let Ok(web_addr) = env::var("CHAT_WEB_ADDR")
+        && !web_addr.is_empty()
+    {
+        let web_listener = TcpListener::bind(&web_addr)
+            .await
+            .expect("could not listen on CHAT_WEB_ADDR");
+        println!("websockets on {}", web_addr);
+        let app = Router::new()
+            .route("/ws", get(websocket))
+            .with_state(shared.clone());
+        tokio::spawn(async move {
+            let service = app.into_make_service_with_connect_info::<SocketAddr>();
+            if let Err(e) = axum::serve(web_listener, service).await {
+                println!("websocket listener stopped: {}", e);
+            }
+        });
+    }
+
+    // make listener socket, bind to port and start listening
+    let listener = TcpListener::bind(("0.0.0.0", port))
+        .await
+        .expect("bind failed");
+    println!("waiting for connection");
 
     loop {
         let (stream, addr) = match listener.accept().await {
             Ok(s) => s,
             Err(_) => continue,
         };
-        let id = next_id;
-        next_id += 1;
+        let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
 
         // turn away connections over the limits before spending anything on them
-        let slot = match take_slot(&connections, &shared.ips, addr) {
+        let slot = match take_slot(&shared.connections, &shared.ips, addr.ip()) {
             Ok(slot) => slot,
             Err(reason) => {
                 println!("{}: refused, {}", addr, reason);
@@ -209,10 +248,12 @@ async fn main() {
             match acceptor {
                 // the tls handshake has to finish within the hello time limit too
                 Some(acceptor) => match timeout(HELLO_TIMEOUT, acceptor.accept(stream)).await {
-                    Ok(Ok(tls)) => handle_client(id, addr.ip(), tls, shared).await,
+                    Ok(Ok(tls)) => {
+                        handle_client(id, addr.ip(), StreamTransport::new(tls), shared).await
+                    }
                     _ => println!("client {}: tls handshake failed", id),
                 },
-                None => handle_client(id, addr.ip(), stream, shared).await,
+                None => handle_client(id, addr.ip(), StreamTransport::new(stream), shared).await,
             }
             // the slot drops here, giving the connection back
             drop(slot);
@@ -224,9 +265,8 @@ async fn main() {
 fn take_slot(
     connections: &Arc<Semaphore>,
     ips: &IpTable,
-    addr: SocketAddr,
+    ip: IpAddr,
 ) -> Result<IpSlot, &'static str> {
-    let ip = addr.ip();
     let mut table = ips.lock().unwrap();
     let state = table.entry(ip).or_default();
 
@@ -251,6 +291,48 @@ fn take_slot(
         ips: Arc::clone(ips),
         _permit: permit,
     })
+}
+
+// a browser connecting to /ws, the limits are checked before the upgrade
+async fn websocket(
+    upgrade: WebSocketUpgrade,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    State(shared): State<Shared>,
+) -> Response {
+    let ip = client_ip(peer, &headers);
+    let slot = match take_slot(&shared.connections, &shared.ips, ip) {
+        Ok(slot) => slot,
+        Err(reason) => {
+            println!("{} (web): refused, {}", ip, reason);
+            return (StatusCode::SERVICE_UNAVAILABLE, reason).into_response();
+        }
+    };
+    let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
+    println!("{} (web): connected", ip);
+    upgrade
+        // nothing bigger than a tcp packet can be, its length has 2 bytes
+        .max_message_size(u16::MAX as usize)
+        .max_frame_size(u16::MAX as usize)
+        .on_upgrade(move |socket| async move {
+            handle_client(id, ip, WsTransport::new(socket), shared).await;
+            // the slot drops here, giving the connection back
+            drop(slot);
+        })
+}
+
+// the browser's real address: caddy on this machine adds it to the end of X-Forwarded-For,
+// anything not from this machine uses its own address, so the header can't be faked from outside
+fn client_ip(peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
+    if !peer.ip().is_loopback() {
+        return peer.ip();
+    }
+    headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|list| list.rsplit(',').next())
+        .and_then(|last| last.trim().parse().ok())
+        .unwrap_or(peer.ip())
 }
 
 // turn on tcp keepalive so dead connections get noticed
@@ -278,100 +360,63 @@ fn load_tls(cert_path: &str, key_path: &str) -> TlsAcceptor {
     TlsAcceptor::from(Arc::new(config))
 }
 
-// works the same over a plain tcp stream or a tls stream
-async fn handle_client<S>(id: u64, ip: IpAddr, stream: S, shared: Shared)
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    // separate halves so this task can read and write at the same time
-    let (mut reader, mut writer) = tokio::io::split(stream);
-    let mut buffer: Vec<u8> = Vec::new();
-
+// works the same over tcp, tls or a websocket
+async fn handle_client<T: Transport>(id: u64, ip: IpAddr, mut transport: T, shared: Shared) {
     // the first packet has to be a hello, and it has to show up in time
-    let hello = match timeout(HELLO_TIMEOUT, read_packet(&mut reader, &mut buffer)).await {
-        Ok(Some(message)) if message["type"] == "hello" => message,
+    let hello = match timeout(HELLO_TIMEOUT, transport.next_packet()).await {
+        Ok(Ok(Some(message))) if message["type"] == "hello" => message,
         _ => {
             println!("client {}: disconnected without joining", id);
             return;
         }
     };
-    let nick = hello["nick"].as_str().unwrap_or("").trim().to_string();
 
-    // nick has to be something, not huge, and one word so /message can find it
-    // control characters could send escape codes to other people's terminals
-    let nick_chars = nick.chars().count();
-    if nick_chars == 0
-        || nick_chars > MAX_NICK_CHARS
-        || nick.contains(char::is_whitespace)
-        || nick.contains(char::is_control)
-    {
-        println!("client {}: bad nick {:?}", id, nick);
-        let line = format!(
-            "username must be 1 to {} characters with no spaces or control characters",
-            MAX_NICK_CHARS
-        );
-        send_errors(&mut writer, &[line]).await;
-        return;
-    }
-
-    // check the password, the account, or the invite code
-    if let Err(lines) = authenticate(id, ip, &hello, &nick, &shared).await {
-        send_errors(&mut writer, &lines).await;
-        return;
-    }
-    shared.ips.lock().unwrap().entry(ip).or_default().failures = 0;
-
-    // claim the username: with accounts a new login replaces the old one,
-    // without accounts there's no way to prove who you are, so it's first come first served
-    let (kick_sender, mut kick_receiver) = unbounded_channel::<String>();
-    let claimed = {
-        let mut sessions = shared.sessions.lock().unwrap();
-        if shared.accounts.is_none() && sessions.contains_key(&nick) {
-            None
-        } else {
-            // a new login takes over the old session's room
-            let room = sessions
-                .get(&nick)
-                .map(|s| s.room.clone())
-                .unwrap_or_else(|| DEFAULT_ROOM.to_string());
-            let old = sessions.insert(
-                nick.clone(),
-                Session {
-                    id,
-                    kick: kick_sender,
-                    room: room.clone(),
-                },
-            );
-            if let Some(old) = &old {
-                let _ = old
-                    .kick
-                    .send("you logged in from somewhere else".to_string());
-            }
-            Some((old.is_some(), room))
+    // a guest asks for any free guest name, everyone else names themselves and logs in
+    let wanted = if hello["guest"] == true {
+        if shared.accounts.is_none() {
+            let line = "this server has no guest logins, pick a username".to_string();
+            send_errors(&mut transport, &[line]).await;
+            return;
         }
+        Wanted::AnyGuest
+    } else {
+        let nick = hello["nick"].as_str().unwrap_or("").trim().to_string();
+        if let Err(line) = check_nick(&nick) {
+            println!("client {}: bad nick {:?}", id, nick);
+            send_errors(&mut transport, &[line]).await;
+            return;
+        }
+        // check the password, the account, the invite code, or the guest password
+        if let Err(lines) = authenticate(id, ip, &hello, &nick, &shared).await {
+            send_errors(&mut transport, &lines).await;
+            return;
+        }
+        Wanted::Nick(nick)
     };
-    let Some((replaced, mut room)) = claimed else {
-        println!("client {}: nick {:?} already in use", id, nick);
-        let lines = [
-            format!("username {} is already in use", nick),
-            "Try again with a different username.".to_string(),
-        ];
-        send_errors(&mut writer, &lines).await;
-        return;
+
+    let (kick_sender, mut kick_receiver) = unbounded_channel::<String>();
+    let (nick, replaced, mut room) = match claim_session(&shared, id, kick_sender, wanted) {
+        Ok(claimed) => claimed,
+        Err(lines) => {
+            println!("client {}: {}", id, lines[0]);
+            send_errors(&mut transport, &lines).await;
+            return;
+        }
     };
 
     // subscribe before the join goes out so this client sees its own join
     let mut receiver = shared.sender.subscribe();
 
-    // tell the new client who is already here, taken after subscribing so no join is missed
-    // and whether they're an admin, so their client can show the admin commands
+    // tell the new client who is already here, taken after subscribing so no join is missed,
+    // whether they're an admin so their client can show the admin commands,
+    // and their own username, which a guest didn't pick
     let mut users: Vec<String> = shared.sessions.lock().unwrap().keys().cloned().collect();
     users.sort();
     let admin = shared.accounts.as_ref().is_some_and(|a| a.is_admin(&nick));
-    let welcome = json!({"type": "users", "nicks": users, "admin": admin});
+    let welcome = json!({"type": "users", "nicks": users, "admin": admin, "nick": nick});
     let room_packet = room_packet(&shared.sessions, &room);
     let rooms = rooms_packet(&shared.sessions.lock().unwrap());
-    if !send_packets(&mut writer, &[welcome, room_packet, rooms]).await {
+    if !send_packets(&mut transport, &[welcome, room_packet, rooms]).await {
         end_session(&shared, &nick, id);
         return;
     }
@@ -389,40 +434,37 @@ where
     }
 
     let mut limiter = RateLimit::new();
-    let mut chunk = [0u8; 4096];
-
-    // chat packets that arrived in the same read as the hello
-    let mut replies = handle_packets(&mut buffer, id, &nick, &mut room, &shared, &mut limiter);
+    let mut replies: Vec<Value> = Vec::new();
+    // websockets get pinged on this timer, tcp has keepalive instead
+    let first_ping = tokio::time::Instant::now() + PING_INTERVAL;
+    let mut ping_timer = tokio::time::interval_at(first_ping, PING_INTERVAL);
 
     loop {
         // answers meant only for this client, like errors and room lists
         if !replies.is_empty() {
             let packets = std::mem::take(&mut replies);
-            if !send_packets(&mut writer, &packets).await {
+            if !send_packets(&mut transport, &packets).await {
                 break;
             }
         }
 
-        // wait for whichever happens first: data from this client or a packet for everyone
+        // wait for whichever happens first: a packet from this client, a packet for everyone,
+        // a kick, or time to check the connection
         tokio::select! {
-            result = reader.read(&mut chunk) => {
-                // 0 bytes means the client hung up, an error means the connection died
-                let n = match result {
-                    Ok(0) => break,
-                    // a client quitting without tls's goodbye message, same as hanging up
-                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                    Err(e) => {
-                        println!("client {}: connection lost ({})", id, e.kind());
-                        break;
-                    }
-                    Ok(n) => n,
-                };
-                buffer.extend_from_slice(&chunk[..n]);
-                replies = handle_packets(&mut buffer, id, &nick, &mut room, &shared, &mut limiter);
-            }
+            result = transport.next_packet() => match result {
+                Ok(Some(message)) => {
+                    replies = handle_packet(&message, id, &nick, &mut room, &shared, &mut limiter);
+                }
+                // the client hung up
+                Ok(None) => break,
+                Err(e) => {
+                    println!("client {}: connection lost ({})", id, e);
+                    break;
+                }
+            },
             // an admin kicked or banned this user, or they logged in somewhere else
             Some(reason) = kick_receiver.recv() => {
-                send_errors(&mut writer, &[reason]).await;
+                send_errors(&mut transport, &[reason]).await;
                 break;
             }
             result = receiver.recv() => match result {
@@ -440,9 +482,8 @@ where
                     {
                         continue;
                     }
-                    let packet = delivery.packet;
                     // a client that won't take data gets dropped instead of hanging here
-                    match timeout(WRITE_TIMEOUT, writer.write_all(&packet)).await {
+                    match timeout(WRITE_TIMEOUT, transport.write_packet(&delivery.packet)).await {
                         Ok(Ok(())) => {}
                         // the write failed, the client is already gone
                         Ok(Err(_)) => break,
@@ -458,6 +499,19 @@ where
                     break;
                 }
                 Err(RecvError::Closed) => break,
+            },
+            _ = ping_timer.tick() => {
+                match timeout(WRITE_TIMEOUT, transport.check_alive()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        println!("client {}: {}", id, e);
+                        break;
+                    }
+                    Err(_) => {
+                        println!("client {}: stopped reading, dropping", id);
+                        break;
+                    }
+                }
             }
         }
     }
@@ -482,6 +536,79 @@ fn end_session(shared: &Shared, nick: &str, id: u64) -> bool {
     } else {
         false
     }
+}
+
+// what a new connection wants to be called
+enum Wanted {
+    Nick(String),
+    // whichever guest name is free
+    AnyGuest,
+}
+
+// claim a username for this connection: the name, whether it replaced an older login, and its room
+// with accounts a new login replaces the old one, but guests and servers without accounts
+// have no way to prove who you are, so for them it's first come first served
+fn claim_session(
+    shared: &Shared,
+    id: u64,
+    kick: UnboundedSender<String>,
+    wanted: Wanted,
+) -> Result<(String, bool, String), Vec<String>> {
+    // picking a guest name and taking it happen under one lock, so two guests can't get the same one
+    let mut sessions = shared.sessions.lock().unwrap();
+    let nick = match wanted {
+        Wanted::AnyGuest => (1..=GUEST_SLOTS)
+            .map(guest_name)
+            .find(|name| !sessions.contains_key(name))
+            .ok_or_else(|| vec!["all guest spots are taken, try again later".to_string()])?,
+        Wanted::Nick(nick) => {
+            let first_come = shared.accounts.is_none() || is_guest_name(&nick);
+            if first_come && sessions.contains_key(&nick) {
+                return Err(vec![
+                    format!("username {} is already in use", nick),
+                    "Try again with a different username.".to_string(),
+                ]);
+            }
+            nick
+        }
+    };
+
+    // a new login takes over the old session's room
+    let room = sessions
+        .get(&nick)
+        .map(|s| s.room.clone())
+        .unwrap_or_else(|| DEFAULT_ROOM.to_string());
+    let old = sessions.insert(
+        nick.clone(),
+        Session {
+            id,
+            kick,
+            room: room.clone(),
+        },
+    );
+    if let Some(old) = &old {
+        let _ = old
+            .kick
+            .send("you logged in from somewhere else".to_string());
+    }
+    Ok((nick, old.is_some(), room))
+}
+
+// nick has to be something, not huge, and one word so /message can find it
+// control characters could send escape codes to other people's terminals
+fn check_nick(nick: &str) -> Result<(), String> {
+    let nick_chars = nick.chars().count();
+    if nick_chars == 0
+        || nick_chars > MAX_NICK_CHARS
+        || nick.contains(char::is_whitespace)
+        || nick.contains(char::is_control)
+    {
+        return Err(format!(
+            "username must be 1 to {} characters with no spaces or control characters",
+            MAX_NICK_CHARS
+        ));
+    }
+    Ok(())
 }
 
 // what a login attempt turned out to be
@@ -510,9 +637,24 @@ async fn authenticate(
                 println!("client {}: wrong password as {:?}", id, nick);
                 Err(failure_lines(&shared.ips, ip, "wrong password"))
             }
-            _ => Ok(()),
+            Some(_) => {
+                clear_failures(&shared.ips, ip);
+                Ok(())
+            }
+            None => Ok(()),
         };
     };
+
+    // guests have no account, their password is just their username so anyone can use them
+    // getting it wrong isn't counted as a failure, and getting it right doesn't clear failures,
+    // otherwise a guest login between guesses would get around the lockout
+    if is_guest_name(nick) {
+        return if password == nick {
+            Ok(())
+        } else {
+            Err(vec![format!("the password for {} is {}", nick, nick)])
+        };
+    }
 
     // argon2 is slow and memory hungry on purpose, so only a couple run at once
     // and they run off the main threads so other clients aren't held up
@@ -536,9 +678,13 @@ async fn authenticate(
     .unwrap_or_else(|_| Auth::Failed("server error".to_string()));
 
     match result {
-        Auth::LoggedIn => Ok(()),
+        Auth::LoggedIn => {
+            clear_failures(&shared.ips, ip);
+            Ok(())
+        }
         Auth::Registered(inviter) => {
             println!("client {}: {} registered, invited by {}", id, nick, inviter);
+            clear_failures(&shared.ips, ip);
             Ok(())
         }
         Auth::WrongLogin => {
@@ -565,6 +711,13 @@ fn failure_lines(ips: &IpTable, ip: IpAddr, reason: &str) -> Vec<String> {
         lines.push("too many failed logins, try again later".to_string());
     }
     lines
+}
+
+// a real login worked, so earlier wrong passwords from this ip are forgiven
+fn clear_failures(ips: &IpTable, ip: IpAddr) {
+    if let Some(state) = ips.lock().unwrap().get_mut(&ip) {
+        state.failures = 0;
+    }
 }
 
 // count a wrong password, true if this one locked the ip out
@@ -611,74 +764,67 @@ impl RateLimit {
     }
 }
 
-// handle every complete packet in the buffer, returns packets for the sender only
-fn handle_packets(
-    buffer: &mut Vec<u8>,
+// handle one packet from the client, returns packets for the sender only
+fn handle_packet(
+    message: &Value,
     id: u64,
     nick: &str,
     room: &mut String,
     shared: &Shared,
     limiter: &mut RateLimit,
 ) -> Vec<Value> {
-    let mut replies = Vec::new();
-    while let Some(message) = extract_packet(buffer) {
-        let kind = message["type"].as_str().unwrap_or("");
-        if kind != "chat" && kind != "private" && kind != "command" {
-            continue;
-        }
-        let text = message["message"].as_str().unwrap_or("");
-        if text.chars().count() > MAX_MESSAGE_CHARS {
-            replies.push(error_packet(&format!(
-                "message too long, the limit is {} characters",
-                MAX_MESSAGE_CHARS
-            )));
-            continue;
-        }
-        // escape codes in a message would run in other people's terminals
-        if text.contains(char::is_control) {
-            replies.push(error_packet("messages can't contain control characters"));
-            continue;
-        }
-        if !limiter.allow() {
-            if !limiter.warned {
-                limiter.warned = true;
-                replies.push(error_packet("slow down, messages are being dropped"));
-            }
-            continue;
-        }
-
-        if kind == "command" {
-            replies.extend(run_command(&message, id, nick, room, shared));
-            continue;
-        }
-
-        if kind == "chat" {
-            println!("{} {}: {}", room, nick, text);
-            let chat = json!({"type": "chat", "nick": nick, "message": text, "room": room});
-            broadcast_message(&shared.sender, &chat, Some(room));
-            continue;
-        }
-
-        // private message: the recipient has to be in the chat right now
-        let to = message["to"].as_str().unwrap_or("").trim();
-        if !shared.sessions.lock().unwrap().contains_key(to) {
-            replies.push(error_packet(&format!(
-                "no user named {} is in the chat",
-                to
-            )));
-            continue;
-        }
-        println!("{} -> {}: {}", nick, to, text);
-        let payload = json!({"type": "private", "from": nick, "to": to, "message": text});
-        if let Some(packet) = encode_packet(&payload) {
-            let _ = shared.sender.send(Delivery {
-                packet: Arc::new(packet),
-                only: Some((nick.to_string(), to.to_string())),
-                room: None,
-            });
-        }
+    let kind = message["type"].as_str().unwrap_or("");
+    if kind != "chat" && kind != "private" && kind != "command" {
+        return Vec::new();
     }
-    replies
+    let text = message["message"].as_str().unwrap_or("");
+    if text.chars().count() > MAX_MESSAGE_CHARS {
+        return vec![error_packet(&format!(
+            "message too long, the limit is {} characters",
+            MAX_MESSAGE_CHARS
+        ))];
+    }
+    // escape codes in a message would run in other people's terminals
+    if text.contains(char::is_control) {
+        return vec![error_packet("messages can't contain control characters")];
+    }
+    if !limiter.allow() {
+        if !limiter.warned {
+            limiter.warned = true;
+            return vec![error_packet("slow down, messages are being dropped")];
+        }
+        return Vec::new();
+    }
+
+    if kind == "command" {
+        return run_command(message, id, nick, room, shared);
+    }
+
+    if kind == "chat" {
+        println!("{} {}: {}", room, nick, text);
+        let chat = json!({"type": "chat", "nick": nick, "message": text, "room": room});
+        broadcast_message(&shared.sender, &chat, Some(room));
+        return Vec::new();
+    }
+
+    // private message: the recipient has to be in the chat right now
+    let to = message["to"].as_str().unwrap_or("").trim();
+    if !shared.sessions.lock().unwrap().contains_key(to) {
+        return vec![error_packet(&format!(
+            "no user named {} is in the chat",
+            to
+        ))];
+    }
+    println!("{} -> {}: {}", nick, to, text);
+    let payload = json!({"type": "private", "from": nick, "to": to, "message": text});
+    if let Some(packet) = encode_packet(&payload) {
+        let _ = shared.sender.send(Delivery {
+            packet: Arc::new(packet),
+            only: Some((nick.to_string(), to.to_string())),
+            room: None,
+        });
+    }
+    Vec::new()
 }
 
 // slash commands, answered with packets for the sender only
@@ -821,10 +967,15 @@ fn admin_command(command: &str, target: &str, nick: &str, shared: &Shared) -> Ve
         "invite" => match accounts.create_invite(nick) {
             Ok(code) => {
                 println!("{} made an invite code", nick);
-                vec![format!(
+                let mut lines = vec![format!(
                     "invite code: {}  (works once, for {} days)",
                     code, INVITE_DAYS
-                )]
+                )];
+                // a link for the browser too, when CHAT_WEB_URL says where the site is
+                if let Some(web_url) = &shared.web_url {
+                    lines.push(format!("invite link: {}", invite_link(web_url, &code)));
+                }
+                lines
             }
             Err(e) => vec![e],
         },
@@ -871,15 +1022,15 @@ fn kick_session(shared: &Shared, nick: &str, reason: &str) -> bool {
 }
 
 // send error lines to one client, false if the write failed or took too long
-async fn send_errors<W: AsyncWrite + Unpin>(writer: &mut W, lines: &[String]) -> bool {
+async fn send_errors<T: Transport>(transport: &mut T, lines: &[String]) -> bool {
     let packets: Vec<Value> = lines.iter().map(|text| error_packet(text)).collect();
-    send_packets(writer, &packets).await
+    send_packets(transport, &packets).await
 }
 
 // send several packets to one client, false if a write failed or took too long
-async fn send_packets<W: AsyncWrite + Unpin>(writer: &mut W, packets: &[Value]) -> bool {
+async fn send_packets<T: Transport>(transport: &mut T, packets: &[Value]) -> bool {
     for packet in packets {
-        if !send_packet(writer, packet).await {
+        if !send_packet(transport, packet).await {
             return false;
         }
     }
@@ -892,30 +1043,14 @@ fn error_packet(text: &str) -> Value {
 }
 
 // send one packet to one client, false if the write failed or took too long
-async fn send_packet<W: AsyncWrite + Unpin>(writer: &mut W, payload: &Value) -> bool {
+async fn send_packet<T: Transport>(transport: &mut T, payload: &Value) -> bool {
     let Some(packet) = encode_packet(payload) else {
         return true;
     };
-    match timeout(WRITE_TIMEOUT, writer.write_all(&packet)).await {
-        Ok(Ok(())) => {}
-        _ => return false,
-    }
-    let _ = writer.flush().await;
-    true
-}
-
-// keep reading until one whole packet is in the buffer, None if the client hung up
-async fn read_packet<R: AsyncRead + Unpin>(reader: &mut R, buffer: &mut Vec<u8>) -> Option<Value> {
-    let mut chunk = [0u8; 4096];
-    loop {
-        if let Some(message) = extract_packet(buffer) {
-            return Some(message);
-        }
-        match reader.read(&mut chunk).await {
-            Ok(0) | Err(_) => return None,
-            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
-        }
-    }
+    matches!(
+        timeout(WRITE_TIMEOUT, transport.write_packet(&packet)).await,
+        Ok(Ok(()))
+    )
 }
 
 // encode once and hand it to every subscribed client, or everyone in one room
@@ -928,27 +1063,4 @@ fn broadcast_message(sender: &Sender<Delivery>, payload: &Value, room: Option<&s
             room: room.map(String::from),
         });
     }
-}
-
-// 2 byte big endian length followed by utf-8 json, None if too big for 2 bytes
-fn encode_packet(payload: &Value) -> Option<Vec<u8>> {
-    let body = payload.to_string().into_bytes();
-    let length = u16::try_from(body.len()).ok()?;
-    let mut packet = length.to_be_bytes().to_vec();
-    packet.extend_from_slice(&body);
-    Some(packet)
-}
-
-// pull one complete packet off the front of the buffer, or None if not all here yet
-fn extract_packet(buffer: &mut Vec<u8>) -> Option<Value> {
-    if buffer.len() < 2 {
-        return None;
-    }
-    let length = u16::from_be_bytes([buffer[0], buffer[1]]) as usize;
-    if buffer.len() < 2 + length {
-        return None;
-    }
-    let body: Vec<u8> = buffer.drain(..2 + length).skip(2).collect();
-    // a bad packet becomes Null and gets ignored
-    Some(serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
