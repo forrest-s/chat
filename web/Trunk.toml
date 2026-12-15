@@ -1,0 +1,14 @@
+# trunk build --release puts the finished page in dist/, which goes to /var/www/chat on the vm
+[build]
+target = "index.html"
+dist = "dist"
+
+# trunk serve, for working on the page: http://127.0.0.1:8080
+[serve]
+addresses = ["127.0.0.1"]
+port = 8080
+
+# pass /ws to the local chat server, the way caddy does on the vm
+[[proxy]]
+backend = "ws://127.0.0.1:3491/ws"
+ws = true

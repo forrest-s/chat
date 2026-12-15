@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+    <meta charset="utf-8">
+    <!-- resizes-content keeps the typing box above the phone keyboard -->
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+    <meta name="theme-color" content="#0b0d0c">
+    <meta name="description" content="Modest Instant Messenger, a small chat with rooms">
+    <title>MIM - Modest Instant Messenger</title>
+    <link data-trunk rel="icon" href="favicon.svg">
+    <link data-trunk rel="css" href="style.css">
+    <link data-trunk rel="rust" data-wasm-opt="z">
+    <script>
+        // pick the saved theme before the page draws, so light mode doesn't flash dark first
+        try {
+            var theme = localStorage.getItem("mim_theme");
+            if (theme) document.documentElement.dataset.theme = theme;
+        } catch (e) {}
+    </script>
+</head>
+<body>
+    <noscript>MIM needs JavaScript and WebAssembly turned on.</noscript>
+</body>
+</html>

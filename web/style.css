@@ -1,0 +1,516 @@
+/* MIM: a terminal look in the browser. one monospace font, boxes with their title on
+   the border like the tui, cyan for you and for focus, magenta for private, yellow for notices.
+   written for a phone first, the side columns join in on wider screens */
+
+:root,
+[data-theme="dark"] {
+    --bg: #0b0d0c;
+    --fg: #d6d8d2;
+    --dim: #737a75;
+    --line: #3b423e;
+    --cyan: #5fd7ff;
+    --magenta: #e48be4;
+    --yellow: #e8d56b;
+    --red: #ff6b6b;
+    --scrim: rgba(0, 0, 0, 0.6);
+    /* faint scanlines, only in the dark */
+    --scan: rgba(255, 255, 255, 0.022);
+    color-scheme: dark;
+}
+
+[data-theme="light"] {
+    --bg: #f3f0e6;
+    --fg: #1d211f;
+    --dim: #6a6e67;
+    --line: #a8a495;
+    --cyan: #006b85;
+    --magenta: #93298f;
+    --yellow: #806200;
+    --red: #b3261e;
+    --scrim: rgba(40, 36, 28, 0.35);
+    --scan: transparent;
+    color-scheme: light;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+html,
+body {
+    margin: 0;
+    height: 100%;
+    background: var(--bg);
+    color: var(--fg);
+}
+
+body {
+    font-family: "Cascadia Mono", "JetBrains Mono", "SF Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace;
+    font-size: 15px;
+    line-height: 1.45;
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+}
+
+body::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 100;
+    background: repeating-linear-gradient(to bottom, var(--scan) 0 1px, transparent 1px 3px);
+}
+
+::selection {
+    background: var(--cyan);
+    color: var(--bg);
+}
+
+/* ---------- boxes, with the title sitting on the top border ---------- */
+
+.box {
+    position: relative;
+    min-height: 0;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 0.9em 0.6em 0.5em;
+    background: var(--bg);
+}
+
+.box:focus-within {
+    border-color: var(--cyan);
+}
+
+.box-title {
+    position: absolute;
+    top: -0.75em;
+    left: 0.7em;
+    max-width: calc(100% - 1.4em);
+    margin: 0;
+    padding: 0 0.2em;
+    font: inherit;
+    font-weight: normal;
+    background: var(--bg);
+    white-space: pre;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.box:focus-within > .box-title {
+    color: var(--cyan);
+}
+
+/* ---------- keys and fields ---------- */
+
+button {
+    font: inherit;
+    color: inherit;
+    background: none;
+    border: 0;
+    padding: 0;
+    cursor: pointer;
+}
+
+.key {
+    min-height: 44px;
+    padding: 0.3em 0.4em;
+    border-radius: 4px;
+    color: var(--fg);
+    white-space: pre;
+}
+
+.key:hover,
+.key:focus-visible {
+    background: var(--cyan);
+    color: var(--bg);
+    outline: none;
+}
+
+.theme .short {
+    display: none;
+}
+
+/* on the chat screen of a phone, the top bar has no room for words */
+.topbar .theme .long {
+    display: none;
+}
+
+.topbar .theme .short {
+    display: inline;
+}
+
+.key:disabled {
+    background: none;
+    color: var(--dim);
+    cursor: default;
+}
+
+input {
+    width: 100%;
+    min-width: 0;
+    padding: 0.35em 0;
+    border: 0;
+    outline: none;
+    background: transparent;
+    color: var(--fg);
+    caret-color: var(--cyan);
+    font: inherit;
+    /* 16px or more, or iphones zoom in on every tap */
+    font-size: 16px;
+}
+
+input::placeholder {
+    color: var(--dim);
+}
+
+.notice {
+    margin: 0.2em 0;
+    color: var(--yellow);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+/* ---------- login ---------- */
+
+.login {
+    min-height: 100dvh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 1rem;
+    padding: 1.5rem 1rem;
+}
+
+.login-box {
+    width: min(100%, 26rem);
+    padding: 1.6rem 1.2rem 1rem;
+}
+
+.login-box > .box-title {
+    color: var(--cyan);
+    font-weight: bold;
+    letter-spacing: 0.2em;
+}
+
+.tagline {
+    margin: 0 0 1.4rem;
+    color: var(--dim);
+}
+
+.login form {
+    display: flex;
+    flex-direction: column;
+    gap: 0.9rem;
+}
+
+.login label {
+    display: flex;
+    flex-direction: column;
+    color: var(--dim);
+}
+
+.login label input {
+    border-bottom: 1px solid var(--line);
+}
+
+.login label input:focus {
+    border-bottom-color: var(--cyan);
+}
+
+.login .primary {
+    width: 100%;
+    border: 1px solid var(--line);
+    text-align: center;
+}
+
+.or {
+    margin: 0.7rem 0;
+    color: var(--dim);
+    text-align: center;
+}
+
+.link {
+    display: block;
+    min-height: 44px;
+    margin: 0.6rem auto 0;
+    color: var(--cyan);
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+}
+
+.messages {
+    min-height: 1.5em;
+    margin-top: 0.4rem;
+}
+
+/* ---------- chat screen: one column on a phone ---------- */
+
+.screen {
+    height: 100dvh;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+        "header"
+        "chat"
+        "typing";
+    gap: 1rem 0.5rem;
+    padding: 0.3rem 0.5rem calc(0.5rem + env(safe-area-inset-bottom));
+}
+
+.topbar {
+    grid-area: header;
+    display: flex;
+    align-items: center;
+    gap: 0.2rem;
+}
+
+.brand {
+    flex: 1;
+    min-width: 0;
+    text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.logo {
+    margin-right: 0.5em;
+    padding: 0 0.35em;
+    background: var(--cyan);
+    color: var(--bg);
+    font-weight: bold;
+    letter-spacing: 0.12em;
+}
+
+.status {
+    margin-left: 0.5em;
+    color: var(--yellow);
+}
+
+.chat {
+    grid-area: chat;
+    display: flex;
+    flex-direction: column;
+}
+
+.lines {
+    flex: 1;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-right: 0.2em;
+}
+
+.line {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.line.notice {
+    margin: 0;
+}
+
+.name.me,
+.line.private .name.me {
+    color: var(--cyan);
+}
+
+.line.private,
+.line.private .name {
+    color: var(--magenta);
+}
+
+.typing {
+    grid-area: typing;
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.7em 0.3em 0.2em 0.7em;
+}
+
+.count.near {
+    color: var(--yellow);
+}
+
+.count.over {
+    color: var(--red);
+}
+
+.send {
+    flex: none;
+    border: 1px solid var(--line);
+    padding: 0.3em 0.8em;
+}
+
+.hints {
+    display: none;
+}
+
+/* the side columns slide in over the chat on a phone */
+.users,
+.rooms {
+    position: fixed;
+    top: 0.9rem;
+    bottom: 0.6rem;
+    z-index: 20;
+    width: min(82vw, 18rem);
+    display: flex;
+    flex-direction: column;
+    transition: transform 0.18s ease-out;
+}
+
+.users {
+    left: 0.5rem;
+    transform: translateX(calc(-100% - 1rem));
+}
+
+.rooms {
+    right: 0.5rem;
+    transform: translateX(calc(100% + 1rem));
+}
+
+.users-open .users,
+.rooms-open .rooms {
+    transform: none;
+}
+
+.scrim {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 10;
+    background: var(--scrim);
+}
+
+.users-open .scrim,
+.rooms-open .scrim {
+    display: block;
+}
+
+.users ul,
+.rooms ul {
+    flex: 1;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    overflow-y: auto;
+}
+
+.row {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    width: 100%;
+    min-height: 44px;
+    padding: 0.25em 0.3em;
+    border-radius: 4px;
+    text-align: left;
+    white-space: pre;
+    overflow: hidden;
+}
+
+.row .sub {
+    color: var(--dim);
+}
+
+.row.me .name {
+    color: var(--cyan);
+}
+
+.row:hover,
+.row:focus-visible {
+    background: var(--cyan);
+    outline: none;
+}
+
+.row:hover .name,
+.row:hover .sub,
+.row:focus-visible .name,
+.row:focus-visible .sub {
+    color: var(--bg);
+}
+
+/* ---------- a tablet or small window: users join on the left ---------- */
+
+@media (min-width: 700px) {
+    .screen {
+        grid-template-columns: 14rem minmax(0, 1fr);
+        grid-template-rows: auto minmax(0, 1fr) auto auto;
+        grid-template-areas:
+            "header header"
+            "users chat"
+            "typing typing"
+            "hints hints";
+        padding-bottom: 0.3rem;
+    }
+
+    .users {
+        grid-area: users;
+        position: relative;
+        width: auto;
+        transform: none;
+        z-index: auto;
+    }
+
+    .users-key,
+    .users-open .scrim {
+        display: none;
+    }
+
+    /* enter sends, like the tui */
+    .send {
+        display: none;
+    }
+
+    .topbar .theme .long {
+        display: inline;
+    }
+
+    .topbar .theme .short {
+        display: none;
+    }
+
+    .hints {
+        display: block;
+        grid-area: hints;
+        margin-top: -0.6rem;
+        color: var(--dim);
+        white-space: pre;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+}
+
+/* ---------- a desktop: rooms join on the right ---------- */
+
+@media (min-width: 1000px) {
+    .screen {
+        grid-template-columns: 15rem minmax(0, 1fr) 15rem;
+        grid-template-areas:
+            "header header header"
+            "users chat rooms"
+            "typing typing typing"
+            "hints hints hints";
+    }
+
+    .rooms {
+        grid-area: rooms;
+        position: relative;
+        width: auto;
+        transform: none;
+        z-index: auto;
+    }
+
+    .rooms-key,
+    .rooms-open .scrim {
+        display: none;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .users,
+    .rooms {
+        transition: none;
+    }
+}

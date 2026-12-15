@@ -1,0 +1,13 @@
+# caddy in front of the chat server: https with a let's encrypt certificate,
+# the browser client's files, and /ws passed through to the server's websocket listener
+# install as /etc/caddy/Caddyfile, then: sudo systemctl reload caddy
+chat.modestmightweb.com {
+	# the built leptos client goes here
+	root * /var/www/chat
+	file_server
+
+	# caddy adds the browser's address to X-Forwarded-For, the server only trusts it from localhost
+	reverse_proxy /ws 127.0.0.1:3491
+
+	encode gzip zstd
+}
