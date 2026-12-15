@@ -298,11 +298,16 @@ where
     let nick = hello["nick"].as_str().unwrap_or("").trim().to_string();
 
     // nick has to be something, not huge, and one word so /message can find it
+    // control characters could send escape codes to other people's terminals
     let nick_chars = nick.chars().count();
-    if nick_chars == 0 || nick_chars > MAX_NICK_CHARS || nick.contains(char::is_whitespace) {
+    if nick_chars == 0
+        || nick_chars > MAX_NICK_CHARS
+        || nick.contains(char::is_whitespace)
+        || nick.contains(char::is_control)
+    {
         println!("client {}: bad nick {:?}", id, nick);
         let line = format!(
-            "username must be 1 to {} characters with no spaces",
+            "username must be 1 to {} characters with no spaces or control characters",
             MAX_NICK_CHARS
         );
         send_errors(&mut writer, &[line]).await;
@@ -629,6 +634,11 @@ fn handle_packets(
             )));
             continue;
         }
+        // escape codes in a message would run in other people's terminals
+        if text.contains(char::is_control) {
+            replies.push(error_packet("messages can't contain control characters"));
+            continue;
+        }
         if !limiter.allow() {
             if !limiter.warned {
                 limiter.warned = true;
@@ -709,9 +719,13 @@ fn change_room(
     // the # is optional when typing, and room names ignore case
     let name = target.trim_start_matches('#').to_lowercase();
     let name_chars = name.chars().count();
-    if name_chars == 0 || name_chars > MAX_ROOM_CHARS || name.contains(char::is_whitespace) {
+    if name_chars == 0
+        || name_chars > MAX_ROOM_CHARS
+        || name.contains(char::is_whitespace)
+        || name.contains(char::is_control)
+    {
         let line = format!(
-            "room names are 1 to {} characters with no spaces",
+            "room names are 1 to {} characters with no spaces or control characters",
             MAX_ROOM_CHARS
         );
         return vec![error_packet(&line)];
