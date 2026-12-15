@@ -75,26 +75,30 @@ server is deployed (step 7). An older server ignores these lines.
 
 ## 6. Teach chat-deploy to install the page
 
-The Deploy workflow now also uploads `web.tar.gz` to `~deploy/incoming/`. Add this to
-`/usr/local/bin/chat-deploy`, before it restarts the service:
+The Deploy workflow now also uploads `web.tar.gz` to `/home/deploy/incoming/`. Add this to the
+**end** of `/usr/local/bin/chat-deploy` (`sudoedit /usr/local/bin/chat-deploy`), after
+`systemctl start chat`. The script runs with `set -euo pipefail`, so a failing step stops it: at the
+end, a bad page fails the Deploy job but never leaves the chat server stopped.
 
-```sh
+```bash
 # the browser client: unpack next to the live page, then swap it in
-if [ -f /home/deploy/incoming/web.tar.gz ]; then
-    rm -rf /var/www/chat.new
-    mkdir -p /var/www/chat.new
-    tar -xzf /home/deploy/incoming/web.tar.gz -C /var/www/chat.new
-    chmod -R a+rX /var/www/chat.new
-    rm -rf /var/www/chat.old
-    if [ -d /var/www/chat ]; then mv /var/www/chat /var/www/chat.old; fi
-    mv /var/www/chat.new /var/www/chat
-    rm /home/deploy/incoming/web.tar.gz
+if [[ -f "$SRC/web.tar.gz" ]]; then
+  rm -rf /var/www/chat.new
+  mkdir -p /var/www/chat.new
+  tar -xzf "$SRC/web.tar.gz" -C /var/www/chat.new
+  chmod -R a+rX /var/www/chat.new
+  rm -rf /var/www/chat.old
+  if [[ -d /var/www/chat ]]; then mv /var/www/chat /var/www/chat.old; fi
+  mv /var/www/chat.new /var/www/chat
+  rm "$SRC/web.tar.gz"
+  echo "page installed in /var/www/chat"
 fi
 ```
 
-Adjust `/home/deploy/incoming` if your script uses a different path. The swap means visitors never
-get half a page, and `/var/www/chat.old` is there to move back if a deploy goes wrong. Caddy doesn't
-need a reload for new files.
+Check it with `sudo bash -n /usr/local/bin/chat-deploy && echo ok`.
+
+The swap means visitors never get half a page. Caddy doesn't need a reload for new files. To go back
+to the previous page: `sudo mv /var/www/chat /var/www/chat.bad && sudo mv /var/www/chat.old /var/www/chat`.
 
 ## 7. Deploy
 
