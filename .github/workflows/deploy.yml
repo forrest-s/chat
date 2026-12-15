@@ -1,0 +1,23 @@
+name: Deploy
+on: workflow_dispatch
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p async_server
+
+      - name: Set up SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.DEPLOY_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          echo "${{ secrets.SSH_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+
+      - name: Upload and restart
+        run: |
+          scp target/release/async_server target/release/chat_admin deploy@${{ secrets.DEPLOY_HOST }}:incoming/
+          ssh deploy@${{ secrets.DEPLOY_HOST }} sudo -n /usr/local/bin/chat-deploy
