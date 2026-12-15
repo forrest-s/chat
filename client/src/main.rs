@@ -1,5 +1,7 @@
-use client::{Incoming, Input, connect, parse_args, parse_input};
+use client::{Incoming, Input, ask_password, connect, help_lines, parse_args, parse_input};
 use std::io::{self, BufRead, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::thread;
 
@@ -9,11 +11,23 @@ fn main() {
     let nick = args.nick;
 
     // ask for the password without showing it on screen
-    let password = rpassword::prompt_password("password (enter for none): ")
-        .expect("could not read password");
+    // a new account asks for the password twice
+    let password = match ask_password(args.invite.is_some()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{}", e);
+            std::process::exit(1);
+        }
+    };
 
     // connect and say hello, tls is used when a ca.pem is found
-    let connection = match connect(&args.host, args.port, &nick, &password) {
+    let connection = match connect(
+        &args.host,
+        args.port,
+        &nick,
+        &password,
+        args.invite.as_deref(),
+    ) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("could not connect: {}", e);
@@ -31,7 +45,10 @@ fn main() {
     let receiver_prompt = prompt.clone();
     let sender = connection.sender;
     let incoming = connection.incoming;
-    thread::spawn(move || receiver(incoming, receiver_prompt));
+    // the receiver learns whether you're an admin, /help reads it here
+    let admin = Arc::new(AtomicBool::new(false));
+    let receiver_admin = Arc::clone(&admin);
+    thread::spawn(move || receiver(incoming, receiver_prompt, receiver_admin));
 
     // main thread reads input and sends chat messages
     print_prompt(&prompt);
@@ -46,8 +63,13 @@ fn main() {
         match &input {
             Input::Quit => break,
             Input::Usage(help) => println!("*** {}", help),
+            Input::Help => {
+                for line in help_lines(admin.load(Ordering::Relaxed), false) {
+                    println!("{}", line);
+                }
+            }
             Input::Ignore => {}
-            Input::Chat(_) | Input::Private { .. } => {
+            Input::Chat(_) | Input::Private { .. } | Input::Command { .. } => {
                 if let Some(packet) = input.packet()
                     && !sender.send(packet)
                 {
@@ -62,12 +84,17 @@ fn main() {
 }
 
 // print every line from the server until it hangs up
-fn receiver(incoming: Receiver<Incoming>, prompt: String) {
+fn receiver(incoming: Receiver<Incoming>, prompt: String, admin: Arc<AtomicBool>) {
     while let Ok(item) = incoming.recv() {
         match item {
             Incoming::Message(line) => print_message(&line.text, &prompt),
-            Incoming::Users(users) => {
-                print_message(&format!("*** in the chat: {}", users.join(", ")), &prompt)
+            Incoming::Users {
+                names,
+                admin: is_admin,
+            } => {
+                admin.store(is_admin, Ordering::Relaxed);
+                print_message(&format!("*** in the chat: {}", names.join(", ")), &prompt);
+                print_message("*** type /help to see the commands", &prompt);
             }
             Incoming::Disconnected => {
                 print_message("*** server disconnected", &prompt);

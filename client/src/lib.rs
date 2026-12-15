@@ -19,6 +19,9 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 // longest message the server accepts, in characters, keep in step with the server
 pub const MAX_MESSAGE_CHARS: usize = 1000;
 
+// shortest password the server accepts for a new account
+pub const MIN_PASSWORD_CHARS: usize = 8;
+
 // where clients connect when no host or port is given
 pub const DEFAULT_HOST: &str = "chat.modestmightweb.com";
 pub const DEFAULT_PORT: u16 = 3490;
@@ -28,11 +31,24 @@ pub struct Args {
     pub nick: String,
     pub host: String,
     pub port: u16,
+    // a code from an admin, given the first time to make an account
+    pub invite: Option<String>,
 }
 
 // read [username] [host] [port], falling back to CHAT_USERNAME and the defaults above
 pub fn parse_args(program: &str) -> Args {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+
+    // --invite CODE can go anywhere, take it out before reading the rest
+    let mut invite = None;
+    if let Some(at) = args.iter().position(|a| a == "--invite") {
+        if at + 1 >= args.len() {
+            usage(program);
+        }
+        invite = Some(args.remove(at + 1));
+        args.remove(at);
+    }
+
     if args.len() > 3 || args.iter().any(|a| a == "-h" || a == "--help") {
         usage(program);
     }
@@ -57,11 +73,39 @@ pub fn parse_args(program: &str) -> Args {
         }),
         None => DEFAULT_PORT,
     };
-    Args { nick, host, port }
+    Args {
+        nick,
+        host,
+        port,
+        invite,
+    }
+}
+
+// ask for the password, twice when making a new account so a typo doesn't lock you out
+pub fn ask_password(registering: bool) -> io::Result<String> {
+    if !registering {
+        return rpassword::prompt_password("password: ");
+    }
+    let first = rpassword::prompt_password("choose a password: ")?;
+    if first.chars().count() < MIN_PASSWORD_CHARS {
+        return Err(io::Error::other(format!(
+            "passwords need at least {} characters",
+            MIN_PASSWORD_CHARS
+        )));
+    }
+    let second = rpassword::prompt_password("same password again: ")?;
+    if first != second {
+        return Err(io::Error::other("the passwords didn't match"));
+    }
+    Ok(first)
 }
 
 fn usage(program: &str) -> ! {
-    eprintln!("usage: {} [username] [host] [port]", program);
+    eprintln!(
+        "usage: {} [username] [host] [port] [--invite CODE]",
+        program
+    );
+    eprintln!("  --invite CODE makes your account the first time, with a code from an admin");
     eprintln!("  username defaults to the CHAT_USERNAME environment variable");
     eprintln!(
         "  host defaults to {}, port to {}",
@@ -73,8 +117,8 @@ fn usage(program: &str) -> ! {
 // what the network thread hands to the screen
 pub enum Incoming {
     Message(Line),
-    // everyone in the chat, sent once right after joining
-    Users(Vec<String>),
+    // everyone in the chat and whether you're an admin, sent once right after joining
+    Users { names: Vec<String>, admin: bool },
     Disconnected,
 }
 
@@ -115,6 +159,9 @@ pub enum Kind {
 pub enum Input {
     Chat(String),
     Private { to: String, text: String },
+    // admin commands, the server checks who's allowed
+    Command { name: String, target: String },
+    Help,
     Quit,
     Usage(&'static str),
     Ignore,
@@ -135,6 +182,7 @@ pub fn parse_input(line: &str) -> Input {
     let command = parts.next().unwrap_or("");
     match command {
         "/q" => Input::Quit,
+        "/help" | "/?" => Input::Help,
         "/message" | "/msg" | "/m" => {
             let to = parts.next().unwrap_or("").trim();
             let text = parts.next().unwrap_or("").trim();
@@ -147,8 +195,53 @@ pub fn parse_input(line: &str) -> Input {
                 }
             }
         }
-        _ => Input::Usage("commands: /m username text (or /message), /q"),
+        "/invite" => Input::Command {
+            name: "invite".to_string(),
+            target: String::new(),
+        },
+        "/kick" | "/ban" | "/unban" => {
+            let target = parts.next().unwrap_or("").trim();
+            if target.is_empty() {
+                Input::Usage("usage: /kick, /ban or /unban followed by a username")
+            } else {
+                Input::Command {
+                    name: command.trim_start_matches('/').to_string(),
+                    target: target.to_string(),
+                }
+            }
+        }
+        _ => Input::Usage("unknown command, type /help to see them all"),
     }
+}
+
+// the /help list, with admin commands only for admins and keys only for the tui
+pub fn help_lines(admin: bool, keys: bool) -> Vec<String> {
+    let mut lines = vec![
+        "*** commands".to_string(),
+        "***   /m username text     private message (also /msg, /message)".to_string(),
+        "***   /help                show this list".to_string(),
+        "***   /q                   leave the chat".to_string(),
+    ];
+    if admin {
+        lines.extend([
+            "*** admin commands".to_string(),
+            "***   /invite              make a one time invite code".to_string(),
+            "***   /kick username       remove someone from the chat".to_string(),
+            "***   /ban username        remove someone and block their account".to_string(),
+            "***   /unban username      let a banned account back in".to_string(),
+        ]);
+    }
+    if keys {
+        lines.extend([
+            "*** keys".to_string(),
+            "***   Tab / Shift+Tab      move between boxes".to_string(),
+            "***   PgUp / PgDn          scroll the chat".to_string(),
+            "***   Home / End           oldest / newest, in the chat box".to_string(),
+            "***   Up / Down, Enter     message someone, in the users box".to_string(),
+            "***   Esc                  back to typing, then quit".to_string(),
+        ]);
+    }
+    lines
 }
 
 impl Input {
@@ -166,6 +259,9 @@ impl Input {
             Input::Chat(text) => Some(json!({"type": "chat", "message": text})),
             Input::Private { to, text } => {
                 Some(json!({"type": "private", "to": to, "message": text}))
+            }
+            Input::Command { name, target } => {
+                Some(json!({"type": "command", "command": name, "target": target}))
             }
             _ => None,
         }
@@ -209,13 +305,22 @@ fn find_ca() -> Option<String> {
 }
 
 // connect, say hello, and start a background thread that runs the network side
-pub fn connect(host: &str, port: u16, nick: &str, password: &str) -> io::Result<Connection> {
+pub fn connect(
+    host: &str,
+    port: u16,
+    nick: &str,
+    password: &str,
+    invite: Option<&str>,
+) -> io::Result<Connection> {
     // a small tokio runtime just for this connection
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
 
-    let hello = json!({"type": "hello", "nick": nick, "password": password});
+    let mut hello = json!({"type": "hello", "nick": nick, "password": password});
+    if let Some(code) = invite {
+        hello["invite"] = json!(code);
+    }
     let (outgoing, outgoing_rx) = unbounded_channel();
     let (incoming_tx, incoming) = mpsc::channel();
 
@@ -327,7 +432,12 @@ async fn run_network<S>(
                                     .collect()
                             })
                             .unwrap_or_default();
-                        if incoming.send(Incoming::Users(users)).is_err() {
+                        let admin = message["admin"].as_bool().unwrap_or(false);
+                        let users = Incoming::Users {
+                            names: users,
+                            admin,
+                        };
+                        if incoming.send(users).is_err() {
                             return;
                         }
                         continue;

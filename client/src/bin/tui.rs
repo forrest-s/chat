@@ -1,6 +1,6 @@
 use client::{
-    ChatSender, Incoming, Input, Kind, Line as ChatLine, MAX_MESSAGE_CHARS, connect, parse_args,
-    parse_input,
+    ChatSender, Incoming, Input, Kind, Line as ChatLine, MAX_MESSAGE_CHARS, ask_password, connect,
+    help_lines, parse_args, parse_input,
 };
 use ratatui::{
     DefaultTerminal, Frame,
@@ -40,6 +40,8 @@ struct App {
     users: BTreeSet<String>,
     // how many lines up from the newest message, 0 means following the latest
     scroll: usize,
+    // whether the server says you're an admin, so /help shows the admin commands
+    admin: bool,
     connected: bool,
 }
 
@@ -98,12 +100,24 @@ fn main() -> std::io::Result<()> {
     let args = parse_args("tui");
     let nick = args.nick;
 
-    // ask before the tui takes over the screen, just press enter if the server has no password
-    let password = rpassword::prompt_password("password (enter for none): ")?;
+    // ask before the tui takes over the screen, twice when making a new account
+    let password = match ask_password(args.invite.is_some()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{}", e);
+            std::process::exit(1);
+        }
+    };
 
     // connect and say hello, tls is used when a ca.pem is found
     // a server without passwords ignores the extra field
-    let connection = match connect(&args.host, args.port, &nick, &password) {
+    let connection = match connect(
+        &args.host,
+        args.port,
+        &nick,
+        &password,
+        args.invite.as_deref(),
+    ) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("could not connect: {}", e);
@@ -118,6 +132,7 @@ fn main() -> std::io::Result<()> {
         messages: Vec::new(),
         users: BTreeSet::new(),
         scroll: 0,
+        admin: false,
         connected: true,
     };
     if connection.encrypted {
@@ -147,7 +162,11 @@ fn run(
         while let Ok(item) = incoming.try_recv() {
             match item {
                 Incoming::Message(line) => app.add(line),
-                Incoming::Users(users) => app.users = users.into_iter().collect(),
+                Incoming::Users { names, admin } => {
+                    app.users = names.into_iter().collect();
+                    app.admin = admin;
+                    app.notice("type /help to see the commands");
+                }
                 Incoming::Disconnected => {
                     app.notice("server disconnected");
                     app.users.clear();
@@ -258,8 +277,13 @@ fn run(
                     match &input {
                         Input::Quit => return Ok("/q typed"),
                         Input::Usage(help) => app.notice(help),
+                        Input::Help => {
+                            for line in help_lines(app.admin, true) {
+                                app.add(ChatLine::notice(line));
+                            }
+                        }
                         Input::Ignore => {}
-                        Input::Chat(_) | Input::Private { .. } => {
+                        Input::Chat(_) | Input::Private { .. } | Input::Command { .. } => {
                             if !app.connected {
                                 app.notice("not connected, message not sent");
                             } else if let Some(packet) = input.packet()
@@ -325,7 +349,9 @@ fn draw(frame: &mut Frame, app: &mut App) {
 
     // help for whichever box has focus
     let help = match app.focus {
-        Focus::Input => " Enter: send  /m username text: private  Tab: switch box  Esc: quit",
+        Focus::Input => {
+            " Enter: send  /m username text: private  /help  Tab: switch box  Esc: quit"
+        }
         Focus::Chat => {
             " ↑/↓ PgUp/PgDn: scroll  Home/End: oldest/newest  Tab: switch box  Esc: back"
         }

@@ -9,3 +9,4 @@ chat = "run -p client --bin tui --"
 CHAT_CA = { value = "certs/remote-ca.pem", relative = true }
 CHAT_CERT = { value = "certs/server.pem", relative = true }
 CHAT_KEY = { value = "certs/server.key", relative = true }
+CHAT_ACCOUNTS = { value = "data/accounts.json", relative = true }
